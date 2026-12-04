@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<link rel="icon" href="data:,">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>weave kv studio</title>
+<style>
+:root { color-scheme: light dark; --bg: #fff; --fg: #18181b; --muted: #71717a; --line: #e4e4e7; --soft: #f4f4f5; --accent: #2563eb; --danger: #dc2626; }
+@media (prefers-color-scheme: dark) { :root { --bg: #09090b; --fg: #fafafa; --muted: #a1a1aa; --line: #27272a; --soft: #18181b; --accent: #60a5fa; --danger: #f87171; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--fg); display: grid; grid-template-columns: 300px 1fr; height: 100vh; }
+aside { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; padding: 12px; gap: 8px; }
+aside h1 { font-size: 15px; margin: 0; }
+aside input { width: 100%; }
+#keys { list-style: none; padding: 0; margin: 0; overflow: auto; flex: 1; min-height: 0; }
+#keys li button { width: 100%; text-align: left; border: 0; background: none; padding: 5px 8px; border-radius: 6px; color: inherit; cursor: pointer; display: flex; justify-content: space-between; gap: 8px; }
+#keys li button:hover, #keys li button[aria-current="true"] { background: var(--soft); }
+#keys code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#keys small { color: var(--muted); white-space: nowrap; }
+main { display: flex; flex-direction: column; min-width: 0; }
+header { display: flex; gap: 8px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+header h2 { font-size: 15px; margin: 0 auto 0 0; font-family: ui-monospace, monospace; word-break: break-all; }
+section { padding: 12px; overflow: auto; flex: 1; }
+pre { background: var(--soft); padding: 10px; border-radius: 8px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border-bottom: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; font-family: ui-monospace, monospace; word-break: break-all; }
+th { color: var(--muted); font-weight: normal; }
+.muted { color: var(--muted); }
+button, input, select, textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
+button { cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--danger); }
+button:disabled { opacity: .5; cursor: default; }
+dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--fg); width: min(560px, 95vw); padding: 0; }
+dialog form { padding: 16px; display: grid; gap: 10px; max-height: 85vh; overflow: auto; }
+dialog label { display: grid; gap: 4px; }
+dialog label span { color: var(--muted); font-size: 12px; }
+dialog textarea { min-height: 120px; font-family: ui-monospace, monospace; }
+dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
+#toast { position: fixed; bottom: 16px; right: 16px; background: var(--danger); color: #fff; padding: 10px 14px; border-radius: 8px; max-width: 480px; display: none; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>weave kv studio</h1>
+  <input id="prefix" placeholder="Key prefix" aria-label="Key prefix">
+  <div class="row"><button id="search">Search</button><button id="new">New string</button></div>
+  <ul id="keys" aria-label="Keys"></ul>
+  <button id="more" hidden>Load more</button>
+</aside>
+<main>
+  <header>
+    <h2 id="title">Pick a key</h2>
+    <span id="meta" class="muted"></span>
+    <button id="edit" disabled>Edit</button>
+    <button id="refresh" disabled>Refresh</button>
+    <button id="delete" class="danger" disabled>Delete</button>
+  </header>
+  <section id="view"><p class="muted">Search for keys, then pick one.</p></section>
+</main>
+<dialog id="editor"><form method="dialog" id="form"></form></dialog>
+<div id="toast" role="alert"></div>
+<script>
+const token = new URLSearchParams(location.search).get("token") || "";
+history.replaceState(null, "", "/");
+const $ = (id) => document.getElementById(id);
+const state = { key: null, next: "", prefix: "" };
+
+async function api(method, path, body) {
+  const res = await fetch(path, { method, headers: { "X-Weave-Token": token, "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+  const data = await res.json().catch(() => ({ error: res.statusText }));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.style.display = "block";
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (t.style.display = "none"), 6000);
+}
+
+const shown = (e) => (e && e.enc === "base64" ? "base64: " + e.v : e ? e.v : "");
+const ttlText = (ms) => (ms < 0 ? "no expiry" : ms + " ms left");
+
+async function search(more) {
+  state.prefix = $("prefix").value;
+  const after = more ? state.next : "";
+  let data;
+  try {
+    data = await api("GET", "/api/keys?prefix=" + encodeURIComponent(state.prefix) + "&after=" + encodeURIComponent(after) + "&limit=100");
+  } catch (e) {
+    return toast(e.message);
+  }
+  if (!more) $("keys").replaceChildren();
+  for (const k of data.keys) {
+    const li = document.createElement("li");
+    const b = document.createElement("button");
+    b.setAttribute("aria-current", state.key === k.key);
+    const name = document.createElement("code");
+    name.textContent = k.key;
+    const type = document.createElement("small");
+    type.textContent = k.type;
+    b.append(name, type);
+    b.onclick = () => open(k.key);
+    li.append(b);
+    $("keys").append(li);
+  }
+  state.next = data.next;
+  $("more").hidden = !data.next;
+  if (!data.keys.length && !more) $("view").innerHTML = '<p class="muted">No keys match.</p>';
+}
+
+async function open(key) {
+  state.key = key;
+  $("title").textContent = key;
+  let v;
+  try {
+    v = await api("GET", "/api/key?key=" + encodeURIComponent(key));
+  } catch (e) {
+    return toast(e.message);
+  }
+  $("meta").textContent = v.type + " · " + ttlText(v.ttlMs);
+  $("refresh").disabled = false;
+  $("delete").disabled = false;
+  $("edit").disabled = v.type !== "string";
+  $("edit").onclick = () => editString(key, v.value);
+  $("view").replaceChildren(render(v));
+  for (const b of $("keys").querySelectorAll("button")) {
+    b.setAttribute("aria-current", b.querySelector("code").textContent === key);
+  }
+}
+
+function table(headers, rows) {
+  const t = document.createElement("table");
+  const head = document.createElement("tr");
+  for (const h of headers) {
+    const th = document.createElement("th");
+    th.textContent = h;
+    head.append(th);
+  }
+  t.append(head);
+  for (const row of rows) {
+    const tr = document.createElement("tr");
+    for (const cell of row) {
+      const td = document.createElement("td");
+      td.textContent = cell;
+      tr.append(td);
+    }
+    t.append(tr);
+  }
+  return t;
+}
+
+function render(v) {
+  const box = document.createElement("div");
+  if (v.type === "string") {
+    const pre = document.createElement("pre");
+    pre.textContent = shown(v.value);
+    box.append(pre);
+  } else if (v.type === "hash") {
+    box.append(table(["field", "value"], Object.entries(v.value).map(([f, e]) => [f, shown(e)])));
+  } else if (v.type === "set" || v.type === "list") {
+    box.append(table(["#", "value"], v.value.map((e, i) => [String(i), shown(e)])));
+  } else if (v.type === "zset") {
+    box.append(table(["score", "member"], v.value.map((m) => [String(m.score), shown(m.member)])));
+  } else if (v.type === "stream") {
+    box.append(table(["id", "fields"], v.value.map((e) => [e.id, Object.entries(e.fields).map(([f, x]) => f + "=" + shown(x)).join("\n")])));
+  }
+  return box;
+}
+
+$("search").onclick = () => search(false);
+$("prefix").onkeydown = (e) => { if (e.key === "Enter") search(false); };
+$("more").onclick = () => search(true);
+$("refresh").onclick = () => state.key && open(state.key);
+
+$("delete").onclick = async () => {
+  if (!state.key || !confirm("Delete " + state.key + "?")) return;
+  try {
+    await api("DELETE", "/api/key?key=" + encodeURIComponent(state.key));
+    state.key = null;
+    $("title").textContent = "Deleted";
+    $("meta").textContent = "";
+    $("view").replaceChildren();
+    $("refresh").disabled = true;
+    $("delete").disabled = true;
+    search(false);
+  } catch (e) {
+    toast(e.message);
+  }
+};
+
+$("new").onclick = () => editString();
+
+function editString(existing, current) {
+  const form = $("form");
+  form.replaceChildren();
+  const h = document.createElement("h3");
+  h.textContent = "Set string";
+  h.style.margin = "0";
+  const key = document.createElement("input");
+  key.placeholder = "key";
+  key.value = existing || "";
+  key.readOnly = !!existing;
+  const value = document.createElement("textarea");
+  if (current) value.value = shown(current);
+  const ttl = document.createElement("input");
+  ttl.type = "number";
+  ttl.min = "0";
+  ttl.value = "0";
+  ttl.placeholder = "seconds, 0 for no expiry";
+  const encoding = document.createElement("select");
+  for (const e of ["text", "base64"]) {
+    const o = document.createElement("option");
+    o.value = e;
+    o.textContent = e;
+    encoding.append(o);
+  }
+  const label = (text, el) => {
+    const l = document.createElement("label");
+    const s = document.createElement("span");
+    s.textContent = text;
+    l.append(s, el);
+    return l;
+  };
+  const buttons = document.createElement("div");
+  buttons.className = "row";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.onclick = () => $("editor").close();
+  cancel.textContent = "Cancel";
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "primary";
+  save.textContent = "Save";
+  save.onclick = async () => {
+    if (!key.value) return toast("A key is needed.");
+    try {
+      let current = null;
+      if (!existing) {
+        const found = await api("GET", "/api/keys?limit=1&prefix=" + encodeURIComponent(key.value));
+        current = found.keys.find((k) => k.key === key.value) || null;
+      }
+      if (current && current.type !== "string" && !confirm("This key holds a " + current.type + ". Replace it with a string?")) return;
+      await api("PUT", "/api/key", { key: key.value, value: { enc: encoding.value, v: value.value }, ttlSeconds: Number(ttl.value) || 0 });
+      $("editor").close();
+      state.key = key.value;
+      search(false);
+      open(key.value);
+    } catch (e) {
+      toast(e.message);
+    }
+  };
+  buttons.append(cancel, save);
+  form.append(h, label("key", key), label("value", value), label("ttl", ttl), label("encoding", encoding), buttons);
+  $("editor").showModal();
+}
+$("form").addEventListener("submit", (e) => e.preventDefault());
+</script>
+</body>
+</html>

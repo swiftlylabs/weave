@@ -1,0 +1,131 @@
+name: Bug Report
+description: Report a bug or issue with weave
+title: "[BUG] "
+labels: ["bug", "needs-triage"]
+assignees: []
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to fill out this bug report! Please provide as much detail as possible.
+
+        **Never paste secrets, tokens or credentials into an issue.**
+
+  - type: input
+    id: version
+    attributes:
+      label: weave Version
+      description: Output of `go list -m github.com/swiftlylabs/weave`, the release tag, or the commit hash you built.
+      placeholder: e.g., v1.0.0, or 13d759c
+    validations:
+      required: true
+
+  - type: input
+    id: go-version
+    attributes:
+      label: Go Version
+      description: Output of `go version`.
+      placeholder: e.g., go1.27.4 linux/amd64
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of weave is affected?
+      options:
+        - PostgreSQL queries and relations (pg)
+        - Schema, codegen, generate, push or pull
+        - PostgreSQL migrations
+        - weave studio
+        - Key-value stores (memory, bolt, Redis/Valkey)
+        - Key-value migrations
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: database
+    attributes:
+      label: Database Version
+      description: PostgreSQL, Redis or Valkey server version, if one is involved.
+      placeholder: e.g., PostgreSQL 17.2, Valkey 8.1
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      description: What operating system are you using?
+      options:
+        - Windows
+        - Linux
+        - macOS
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: A clear and concise description of what the bug is.
+      placeholder: Describe the bug...
+    validations:
+      required: true
+
+  - type: textarea
+    id: code
+    attributes:
+      label: Code
+      description: The smallest model, query or store call that reproduces the problem.
+      render: go
+      placeholder: |
+        //weave:table users
+        type User struct {
+            ID int64 `db:"id,pk,identity"`
+        }
+        users, err := pg.Select(pool, db.Users).Where(pg.Gt(db.Users.ID, 1)).All(ctx)
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to Reproduce
+      description: Steps to reproduce the behavior
+      placeholder: |
+        1. Run the migration / code above against PostgreSQL 17 (or the store used)
+        2. See error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: A clear and concise description of what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior
+      description: A clear and concise description of what actually happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs/Console Output
+      description: If applicable, add the error, query or database log.
+      render: text
+      placeholder: Paste your logs here...
+
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional Context
+      description: Add any other context about the problem here.

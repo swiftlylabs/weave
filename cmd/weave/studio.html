@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<link rel="icon" href="data:,">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>weave studio</title>
+<style>
+:root { color-scheme: light dark; --bg: #fff; --fg: #18181b; --muted: #71717a; --line: #e4e4e7; --soft: #f4f4f5; --accent: #2563eb; --danger: #dc2626; }
+@media (prefers-color-scheme: dark) { :root { --bg: #09090b; --fg: #fafafa; --muted: #a1a1aa; --line: #27272a; --soft: #18181b; --accent: #60a5fa; --danger: #f87171; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--fg); display: grid; grid-template-columns: 240px 1fr; height: 100vh; }
+aside { border-right: 1px solid var(--line); overflow: auto; padding: 12px; }
+aside h1 { font-size: 15px; margin: 0 0 12px; }
+aside input { width: 100%; }
+aside ul { list-style: none; padding: 0; margin: 8px 0 0; }
+aside li button { width: 100%; text-align: left; border: 0; background: none; padding: 6px 8px; border-radius: 6px; color: inherit; cursor: pointer; }
+aside li button:hover, aside li button[aria-current="true"] { background: var(--soft); }
+main { display: flex; flex-direction: column; min-width: 0; }
+header { display: flex; gap: 8px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+header h2 { font-size: 15px; margin: 0 auto 0 0; }
+.grid { overflow: auto; flex: 1; }
+table { border-collapse: collapse; width: max-content; min-width: 100%; }
+th, td { border-bottom: 1px solid var(--line); padding: 6px 10px; text-align: left; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+th { position: sticky; top: 0; background: var(--bg); cursor: pointer; user-select: none; }
+th small { display: block; color: var(--muted); font-weight: normal; }
+tbody tr { cursor: pointer; }
+tbody tr:hover { background: var(--soft); }
+td.null { color: var(--muted); font-style: italic; }
+button, input, select, textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
+button { cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--danger); }
+button:disabled { opacity: .5; cursor: default; }
+dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--fg); width: min(560px, 95vw); padding: 0; }
+dialog form { padding: 16px; display: grid; gap: 10px; max-height: 80vh; overflow: auto; }
+dialog label { display: grid; gap: 4px; }
+dialog label span { color: var(--muted); font-size: 12px; }
+dialog textarea { min-height: 70px; font-family: ui-monospace, monospace; }
+dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
+.nullbox { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
+#toast { position: fixed; bottom: 16px; right: 16px; background: var(--danger); color: #fff; padding: 10px 14px; border-radius: 8px; max-width: 480px; display: none; white-space: pre-wrap; }
+.empty { padding: 40px; color: var(--muted); }
+</style>
+</head>
+<body>
+<aside>
+  <h1>weave studio</h1>
+  <input id="filter" placeholder="Filter tables" aria-label="Filter tables">
+  <ul id="tables"></ul>
+</aside>
+<main>
+  <header>
+    <h2 id="title">Pick a table</h2>
+    <span id="count"></span>
+    <button id="prev" aria-label="Previous page">&larr;</button>
+    <button id="next" aria-label="Next page">&rarr;</button>
+    <button id="refresh">Refresh</button>
+    <button id="add" class="primary" disabled>Add row</button>
+  </header>
+  <div class="grid"><table><thead id="head"></thead><tbody id="body"></tbody></table><div id="empty" class="empty"></div></div>
+</main>
+<dialog id="editor"><form method="dialog" id="form"></form></dialog>
+<div id="toast" role="alert"></div>
+<script>
+const token = new URLSearchParams(location.search).get("token") || "";
+history.replaceState(null, "", "/");
+const $ = (id) => document.getElementById(id);
+const state = { schema: null, table: null, offset: 0, limit: 100, order: "", dir: "asc", total: 0 };
+
+async function api(method, path, body) {
+  const res = await fetch(path, { method, headers: { "X-Weave-Token": token, "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+  const data = await res.json().catch(() => ({ error: res.statusText }));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.style.display = "block";
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (t.style.display = "none"), 6000);
+}
+
+const key = (t) => (t.schema ? t.schema + "." : "") + t.name;
+const isJSON = (c) => /^jsonb?$/.test(c.type) || c.type.endsWith("[]");
+const show = (v) => (v === null ? "NULL" : typeof v === "object" ? JSON.stringify(v) : String(v));
+
+async function loadSchema() {
+  try {
+    state.schema = await api("GET", "/api/schema");
+  } catch (e) {
+    return toast(e.message);
+  }
+  renderTables();
+}
+
+function renderTables() {
+  const q = $("filter").value.toLowerCase();
+  $("tables").replaceChildren(...state.schema.tables.filter((t) => key(t).toLowerCase().includes(q)).map((t) => {
+    const li = document.createElement("li");
+    const b = document.createElement("button");
+    b.textContent = key(t);
+    b.setAttribute("aria-current", state.table && key(state.table) === key(t));
+    b.onclick = () => { state.table = t; state.offset = 0; state.order = ""; renderTables(); loadRows(); };
+    li.append(b);
+    return li;
+  }));
+}
+
+async function loadRows() {
+  const t = state.table;
+  if (!t) return;
+  $("title").textContent = key(t);
+  $("add").disabled = false;
+  const p = new URLSearchParams({ table: key(t), offset: state.offset, limit: state.limit, order: state.order, dir: state.dir });
+  let data;
+  try {
+    data = await api("GET", "/api/rows?" + p);
+  } catch (e) {
+    return toast(e.message);
+  }
+  state.total = data.total;
+  $("count").textContent = data.total ? `${state.offset + 1}–${state.offset + data.rows.length} of ${data.total}` : "0 rows";
+  $("prev").disabled = state.offset === 0;
+  $("next").disabled = state.offset + state.limit >= data.total;
+  const tr = document.createElement("tr");
+  for (const c of t.columns) {
+    const th = document.createElement("th");
+    th.textContent = c.name + (state.order === c.name ? (state.dir === "asc" ? " ↑" : " ↓") : "");
+    const small = document.createElement("small");
+    small.textContent = c.type + (t.primaryKey?.includes(c.name) ? " · pk" : "") + (c.notNull ? "" : " · null");
+    th.append(small);
+    th.onclick = () => { state.dir = state.order === c.name && state.dir === "asc" ? "desc" : "asc"; state.order = c.name; loadRows(); };
+    tr.append(th);
+  }
+  $("head").replaceChildren(tr);
+  $("body").replaceChildren(...data.rows.map((row) => {
+    const r = document.createElement("tr");
+    for (const c of t.columns) {
+      const td = document.createElement("td");
+      td.textContent = show(row[c.name]);
+      if (row[c.name] === null) td.className = "null";
+      r.append(td);
+    }
+    r.onclick = () => edit(row);
+    return r;
+  }));
+  $("empty").textContent = data.rows.length ? "" : "No rows";
+}
+
+function edit(row) {
+  const t = state.table;
+  const form = $("form");
+  const inputs = {};
+  form.replaceChildren();
+  const h = document.createElement("h3");
+  h.textContent = row ? "Edit row" : "Add row";
+  h.style.margin = "0";
+  form.append(h);
+  for (const c of t.columns) {
+    const label = document.createElement("label");
+    const span = document.createElement("span");
+    span.textContent = `${c.name} · ${c.type}${c.identity ? " · identity" : ""}${c.default ? " · default " + c.default : ""}`;
+    const v = row ? row[c.name] : undefined;
+    const input = document.createElement(isJSON(c) ? "textarea" : "input");
+    input.value = v === undefined || v === null ? "" : typeof v === "object" ? JSON.stringify(v, null, 2) : String(v);
+    if (!row) input.placeholder = c.identity || c.default ? "leave empty for the default" : "";
+    label.append(span, input);
+    let nullBox;
+    if (!c.notNull) {
+      const wrap = document.createElement("span");
+      wrap.className = "nullbox";
+      nullBox = document.createElement("input");
+      nullBox.type = "checkbox";
+      nullBox.checked = row ? v === null : false;
+      wrap.append(nullBox, "NULL");
+      label.append(wrap);
+    }
+    inputs[c.name] = { c, input, nullBox, before: input.value, wasNull: row ? v === null : false };
+    form.append(label);
+  }
+  const buttons = document.createElement("div");
+  buttons.className = "row";
+  const cancel = document.createElement("button");
+  cancel.textContent = "Cancel";
+  cancel.type = "button";
+  cancel.onclick = () => $("editor").close();
+  buttons.append(cancel);
+  if (row && t.primaryKey?.length) {
+    const del = document.createElement("button");
+    del.textContent = "Delete";
+    del.className = "danger";
+    del.type = "button";
+    del.onclick = async () => {
+      if (!confirm("Delete this row?")) return;
+      try { await api("DELETE", "/api/rows?table=" + encodeURIComponent(key(t)), { key: pk(row) }); $("editor").close(); loadRows(); } catch (e) { toast(e.message); }
+    };
+    buttons.append(del);
+  }
+  const save = document.createElement("button");
+  save.textContent = row ? "Save" : "Insert";
+  save.className = "primary";
+  save.type = "button";
+  save.disabled = row && !t.primaryKey?.length;
+  save.title = save.disabled ? "Rows of a table without a primary key cannot be edited" : "";
+  save.onclick = async () => {
+    const values = {};
+    try {
+      for (const [name, f] of Object.entries(inputs)) {
+        const isNull = f.nullBox?.checked;
+        if (!isNull && f.wasNull && f.input.value === "") throw new Error(`enter a value for ${name}, or keep NULL ticked`);
+        if (row && f.input.value === f.before && isNull === f.wasNull) continue;
+        if (!row && f.input.value === "" && !isNull) continue;
+        values[name] = isNull ? null : isJSON(f.c) ? JSON.parse(f.input.value) : f.input.value;
+      }
+      if (row) await api("PATCH", "/api/rows?table=" + encodeURIComponent(key(t)), { key: pk(row), values });
+      else await api("POST", "/api/rows?table=" + encodeURIComponent(key(t)), { values });
+      $("editor").close();
+      loadRows();
+    } catch (e) {
+      toast(e.message);
+    }
+  };
+  buttons.append(save);
+  form.append(buttons);
+  $("editor").showModal();
+}
+
+function pk(row) {
+  return Object.fromEntries(state.table.primaryKey.map((c) => [c, row[c]]));
+}
+
+$("filter").oninput = renderTables;
+// Enter in a field must not submit the dialog: changes are saved by the Save button only.
+$("form").addEventListener("submit", (e) => e.preventDefault());
+$("refresh").onclick = () => { loadSchema(); loadRows(); };
+$("prev").onclick = () => { state.offset = Math.max(0, state.offset - state.limit); loadRows(); };
+$("next").onclick = () => { state.offset += state.limit; loadRows(); };
+$("add").onclick = () => edit(null);
+loadSchema();
+</script>
+</body>
+</html>

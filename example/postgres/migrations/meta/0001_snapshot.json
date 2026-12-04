@@ -1,0 +1,185 @@
+{
+  "version": 1,
+  "id": "7OSQFALCXWEN5NWL5K2DM5GTFL",
+  "enums": [
+    {
+      "name": "genre",
+      "values": [
+        "fantasy",
+        "science fiction"
+      ]
+    }
+  ],
+  "tables": [
+    {
+      "name": "authors",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "notNull": true,
+          "identity": true
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "notNull": true
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "notNull": true,
+          "default": "now()"
+        }
+      ],
+      "primaryKey": [
+        "id"
+      ],
+      "uniques": [
+        {
+          "name": "authors_name_key",
+          "columns": [
+            "name"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "books",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "notNull": true,
+          "identity": true
+        },
+        {
+          "name": "author_id",
+          "type": "bigint",
+          "notNull": true
+        },
+        {
+          "name": "title",
+          "type": "text",
+          "notNull": true
+        },
+        {
+          "name": "year",
+          "type": "integer",
+          "notNull": true
+        },
+        {
+          "name": "genre",
+          "type": "genre",
+          "notNull": true
+        },
+        {
+          "name": "rating",
+          "type": "double precision"
+        }
+      ],
+      "primaryKey": [
+        "id"
+      ],
+      "uniques": [
+        {
+          "name": "books_title_key",
+          "columns": [
+            "title"
+          ]
+        }
+      ],
+      "indexes": [
+        {
+          "name": "books_author_id_idx",
+          "columns": [
+            "author_id"
+          ]
+        }
+      ],
+      "foreignKeys": [
+        {
+          "name": "books_author_id_fkey",
+          "columns": [
+            "author_id"
+          ],
+          "refTable": "authors",
+          "refColumns": [
+            "id"
+          ],
+          "onDelete": "CASCADE"
+        }
+      ]
+    },
+    {
+      "name": "shelf_books",
+      "columns": [
+        {
+          "name": "shelf_id",
+          "type": "bigint",
+          "notNull": true
+        },
+        {
+          "name": "book_id",
+          "type": "bigint",
+          "notNull": true
+        }
+      ],
+      "primaryKey": [
+        "shelf_id",
+        "book_id"
+      ],
+      "foreignKeys": [
+        {
+          "name": "shelf_books_book_id_fkey",
+          "columns": [
+            "book_id"
+          ],
+          "refTable": "books",
+          "refColumns": [
+            "id"
+          ],
+          "onDelete": "CASCADE"
+        },
+        {
+          "name": "shelf_books_shelf_id_fkey",
+          "columns": [
+            "shelf_id"
+          ],
+          "refTable": "shelves",
+          "refColumns": [
+            "id"
+          ],
+          "onDelete": "CASCADE"
+        }
+      ]
+    },
+    {
+      "name": "shelves",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "notNull": true,
+          "identity": true
+        },
+        {
+          "name": "label",
+          "type": "text",
+          "notNull": true
+        }
+      ],
+      "primaryKey": [
+        "id"
+      ],
+      "uniques": [
+        {
+          "name": "shelves_label_key",
+          "columns": [
+            "label"
+          ]
+        }
+      ]
+    }
+  ]
+}

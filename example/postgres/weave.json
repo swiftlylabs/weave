@@ -1,0 +1,4 @@
+{
+  "schema": "./db",
+  "out": "./migrations"
+}
