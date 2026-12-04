@@ -22,12 +22,9 @@ go install github.com/swiftlylabs/weave/cmd/weave@latest   # the CLI (or downloa
 | `pg`               | Typed queries (`Select`, `SelectAs`, `Insert`, `Update`, `Delete`), filters, relations, `Raw`, migrations. |
 | `pg/schema`        | The schema model: snapshots, diffs to SQL, introspection of a live database, `Push`.         |
 | `pg/codegen`       | Reads `//weave:table` structs and writes the typed tables; turns a database back into structs. |
-| `cmd/weave`        | The CLI: `codegen`, `generate`, `migrate`, `push`, `pull`, `check`, `up`, `studio`.           |
+| `cmd/weave`        | The CLI: `codegen`, `generate`, `migrate`, `push`, `pull`, `check`, `up`.           |
 | `kv`               | The `Store` interface, typed keyspaces (`Model`, `Hash`, `Set`, `SortedSet`, `List`, `Counter`) and migrations. |
 | `kv/memory`, `kv/bolt`, `kv/redis` | The stores. `kv/redis` serves Redis and Valkey: single node, sentinel or cluster. |
-| `kv/studio`        | The browser UI and JSON API behind `cmd/kvstudio`.                                            |
-| `cmd/kvstudio`     | A browser UI over one bbolt or Redis store.                                                   |
-| `studio`           | Source of both studio pages: React with [Kumiko](https://kumiko.swiftlylabs.net) components. `npm ci && npm run build` there writes `kv/studio/studio.html` and `cmd/weave/studio.html`, which are committed so Go users need no Node. |
 | `tests`            | External tests, mirroring the package layout.                                                 |
 | `skills/weave`     | A skill that teaches coding agents to use weave.                                              |
 | `example/postgres` | A schema package, generated migrations, inserts, upserts, filters, relations and aggregates.  |
@@ -376,9 +373,8 @@ err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 | `weave pull -package db` | Reads the database and writes `schema.go`, `weave_gen.go` and a baseline snapshot, so `generate` continues from what the database has. Never overwrites `schema.go`. |
 | `weave check`    | Fails when snapshots and migrations disagree, when two branches both generated the next migration, or when the schema package has changes no migration holds. For CI. |
 | `weave up`       | Rewrites snapshots in the current snapshot format.                                            |
-| `weave studio`   | A local pgAdmin-style web UI at `http://127.0.0.1:4983`: a schema tree; per table, Browse (filter, sort, page, edit cells in place, insert and delete rows) and Structure (columns, keys, indexes, foreign keys, checks); and a SQL tab that runs any statement. |
 
-Flags: `-schema` (default `./db`), `-out` (default `./migrations`), `-url` (default `$DATABASE_URL`), `-schemas` (extra database schemas for `pull` and `studio`), `-name` (migration name for `generate`), `-force` (apply data-losing changes without asking, for `push`), `-package` (package name for `pull`, default `db`), `-addr` (listen address for `studio`, default `127.0.0.1:4983`). A `weave.json` in the working directory sets the same keys:
+Flags: `-schema` (default `./db`), `-out` (default `./migrations`), `-url` (default `$DATABASE_URL`), `-schemas` (extra database schemas for `pull`), `-name` (migration name for `generate`), `-force` (apply data-losing changes without asking, for `push`), `-package` (package name for `pull`, default `db`). A `weave.json` in the working directory sets the same keys:
 
 ```json
 { "schema": "./db", "out": "./migrations", "url": "postgres://localhost:5432/app", "schemas": ["auth"] }
@@ -403,8 +399,6 @@ err = pg.Rollback(ctx, pool, migrations, 1)    // runs the newest applied migrat
 ```
 
 Every migration and push takes one PostgreSQL advisory lock, so replicas starting together apply each change once. `schema.Push(ctx, pool, db.Schema, false)` does what `weave push` does from code, which suits tests; it refuses to drop data unless the last argument is true.
-
-`weave studio` listens on `127.0.0.1:4983` by default (`-addr` changes it) and prints a URL with a one-time token. API calls without the token, or with a Host header that is not localhost or an IP address, are refused. The SQL tab runs whatever is typed with the connection's rights, so treat the URL like the database password.
 
 Introspection reads tables, columns, primary keys, unique constraints, checks, indexes (including partial and expression indexes, with their `DESC` and `NULLS` ordering), foreign keys and enums in the current schema. It does not read views, materialized views, triggers or policies: `push` neither creates nor drops those, so keep them in migrations.
 
@@ -509,18 +503,6 @@ sub, err := bus.PSubscribe(ctx, "orders.*", "user:[0-9]?")
 
 Redis and Valkey deliver to any client. Memory and bbolt deliver only to subscribers of the same open store object. A subscriber whose buffer is full misses the newest message, so a slow reader cannot block `Publish`.
 
-### Key-value studio
-
-`cmd/kvstudio` is a local web UI over one store. It shows keys as a tree grouped on `:`, creates keys of every type, edits them (hash fields, set and sorted-set members and scores, list pushes and pops, stream appends, strings), sets or clears any key's TTL, and deletes keys. On Redis and Valkey a Console tab runs raw commands as `redis-cli` does; it refuses commands that hold the connection open, such as `SUBSCRIBE` and `MONITOR`.
-
-```bash
-go run ./cmd/kvstudio -store bolt:app.db
-go run ./cmd/kvstudio -store redis://localhost:6379/0
-go run ./cmd/kvstudio -store cluster:redis://localhost:7000?addr=localhost:7001&addr=localhost:7002
-```
-
-It listens on `127.0.0.1:4984` by default and prints a one-time token URL. Memory is refused, since nothing else could read it. The API needs the token in `X-Weave-Token`, and refuses Host headers that are not localhost or an IP address. Paging loads every matching key first, so use it on stores that are not huge.
-
 ### Key-value migrations
 
 ```go
@@ -548,7 +530,6 @@ go run ../../cmd/weave generate -name next    # after changing db/schema.go (wea
 go run ./example/kv                                  # in-memory store
 STORE=bolt:app.db go run ./example/kv                # bbolt file
 STORE=redis://localhost:6379/0 go run ./example/kv   # Redis or Valkey
-go run ./cmd/kvstudio -store bolt:app.db             # browse and edit the store in a browser
 ```
 
 ## Development
@@ -591,7 +572,6 @@ go test -run='^$' -fuzz='^FuzzKVDifferential$' -fuzztime=10m ./tests/fuzz/
 | `FuzzKVDifferential` | Random operation sequences on the memory or bbolt store against a model of Redis semantics: results, error classes and live keys after every step. |
 | `FuzzKVCodec` | Arbitrary bytes as keys, values, hash fields and typed keyspace values, read back through the store and prefix scans. |
 | `FuzzGlob` | The pattern-subscription matcher on arbitrary patterns and strings: no panic, no runaway backtracking, and a pattern without special characters matches only itself. |
-| `FuzzStudioAPI` | Arbitrary methods, targets, bodies and Host headers against the KV studio: no panic, no 5xx, valid JSON, nothing succeeds without the token, and a Host that is neither localhost nor an IP address never gets a success response. |
 | `FuzzSqlPlaceholders` | `pg.Sql` with arbitrary text: only the documented placeholder panic, and every argument reaches the statement. |
 | `FuzzParseField` | Arbitrary struct tags: a field that is not skipped always has a column name. |
 | `FuzzNormalizeType`, `FuzzNormalizeDefault` | Normalising column types and defaults is idempotent, so tags and database values compare equal. |

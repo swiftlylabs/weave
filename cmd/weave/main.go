@@ -27,7 +27,6 @@ Commands:
   pull       read the database and write the schema package
   check      check the migrations directory: versions, snapshots and their order
   up         rewrite snapshots in the current snapshot format
-  studio     browse and edit the database in a local web UI
 
 Flags come from weave.json in the current directory when present ({"schema": "./db", "out": "./migrations",
 "url": "postgres://..."}), then from the command line. The url defaults to $DATABASE_URL.
@@ -67,11 +66,10 @@ func run(ctx context.Context, cmd string, args []string, stdin io.Reader, stdout
 	fs.StringVar(&cfg.Schema, "schema", cfg.Schema, "directory of the Go package with //weave:table structs")
 	fs.StringVar(&cfg.Out, "out", cfg.Out, "migrations directory")
 	fs.StringVar(&cfg.URL, "url", cfg.URL, "database URL")
-	schemas := fs.String("schemas", strings.Join(cfg.Schemas, ","), "database schemas to read besides the current one, comma separated (pull, studio)")
+	schemas := fs.String("schemas", strings.Join(cfg.Schemas, ","), "database schemas to read besides the current one, comma separated (pull)")
 	name := fs.String("name", "migration", "migration name (generate)")
 	force := fs.Bool("force", false, "apply changes that drop data without asking (push)")
 	pkg := fs.String("package", "db", "package name for a new schema file (pull)")
-	addr := fs.String("addr", "127.0.0.1:4983", "listen address (studio)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -104,8 +102,6 @@ func run(ctx context.Context, cmd string, args []string, stdin io.Reader, stdout
 		return k.check()
 	case "up":
 		return k.up()
-	case "studio":
-		return k.studio(ctx, *addr)
 	}
 	return fmt.Errorf("weave: unknown command %q\n\n%s", cmd, usage)
 }

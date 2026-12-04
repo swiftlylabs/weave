@@ -2,4 +2,3 @@ out/
 release/
 *.exe
 *.db
-node_modules/

@@ -39,7 +39,6 @@ body:
         - PostgreSQL queries and relations (pg)
         - Schema, codegen, generate, push or pull
         - PostgreSQL migrations
-        - weave studio
         - Key-value stores (memory, bolt, Redis/Valkey)
         - Key-value migrations
         - Not sure

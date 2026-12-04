@@ -1,6 +1,6 @@
 ---
 name: weave
-description: Work with weave, a Drizzle-style Go database layer. PostgreSQL (package pg): schema as Go structs with //weave:table, //weave:enum and //weave:check, //weave:index, //weave:fk directives and db, default, dbtype, references, rel tags; go generate writes typed tables; typed queries Select, SelectAs (joins, GROUP BY, aggregates), Insert with upserts, Update, Delete, Batch, set operations (SetOf), CTEs, filters, relations with With and Load, Raw, ViewSQL; schema tooling in pg/schema (Introspect, Diff, Push); the weave CLI (codegen, generate, migrate, push, pull, check, up, studio) with migration files and snapshots. Key-value (packages kv, kv/memory, kv/bolt, kv/redis): kv.Store over memory, bbolt, Redis, Valkey and Redis Cluster with strings, hashes, sets, sorted sets, lists, streams, counters and TTLs; typed keyspaces (kv.NewModel, NewHash, NewSet, NewSortedSet, NewList, NewCounter); pub/sub through kv.Bus; kv.Migrate; cmd/kvstudio. Use when a Go project imports github.com/swiftlylabs/weave/pg or weave/kv, has //weave:table structs or a weave.json, or when asked to add a table, column, relation, query, migration, cache, session store, leaderboard, queue, stream or pub/sub channel in such a project.
+description: Work with weave, a Drizzle-style Go database layer. PostgreSQL (package pg): schema as Go structs with //weave:table, //weave:enum and //weave:check, //weave:index, //weave:fk directives and db, default, dbtype, references, rel tags; go generate writes typed tables; typed queries Select, SelectAs (joins, GROUP BY, aggregates), Insert with upserts, Update, Delete, Batch, set operations (SetOf), CTEs, filters, relations with With and Load, Raw, ViewSQL; schema tooling in pg/schema (Introspect, Diff, Push); the weave CLI (codegen, generate, migrate, push, pull, check, up) with migration files and snapshots. Key-value (packages kv, kv/memory, kv/bolt, kv/redis): kv.Store over memory, bbolt, Redis, Valkey and Redis Cluster with strings, hashes, sets, sorted sets, lists, streams, counters and TTLs; typed keyspaces (kv.NewModel, NewHash, NewSet, NewSortedSet, NewList, NewCounter); pub/sub through kv.Bus; kv.Migrate. Use when a Go project imports github.com/swiftlylabs/weave/pg or weave/kv, has //weave:table structs or a weave.json, or when asked to add a table, column, relation, query, migration, cache, session store, leaderboard, queue, stream or pub/sub channel in such a project.
 ---
 
 # weave
@@ -13,7 +13,6 @@ Go database layer modelled on Drizzle. `pg` is typed SQL for PostgreSQL on pgx: 
 go get github.com/swiftlylabs/weave/pg            # PostgreSQL
 go get github.com/swiftlylabs/weave/kv github.com/swiftlylabs/weave/kv/memory   # or kv/bolt, kv/redis
 go install github.com/swiftlylabs/weave/cmd/weave@latest
-go install github.com/swiftlylabs/weave/cmd/kvstudio@latest   # optional key-value browser
 ```
 
 Needs Go 1.26+. Connections are pgx's: `pgxpool.New(ctx, url)` from `github.com/jackc/pgx/v5/pgxpool`.
@@ -288,11 +287,8 @@ Things that go to hand-written SQL in a migration, not generated: removing or re
 | `weave pull -package db` | reads the database and writes `schema.go`, `weave_gen.go` and `meta/0000_snapshot.json` as the baseline for `generate`; refuses to overwrite an existing `schema.go` |
 | `weave check` | fails on snapshot and migration drift, two branches that both generated the next migration, or schema changes not in any migration; for CI |
 | `weave up` | rewrites snapshots in the current format |
-| `weave studio [-addr 127.0.0.1:4983]` | local pgAdmin-style web UI: browse, filter, sort and edit rows, view table structure, run SQL; prints a one-time token URL |
 
-Flags: `-schema` (default `./db`), `-out` (default `./migrations`), `-url` (default `$DATABASE_URL`), `-schemas` (extra database schemas for `pull` and `studio`), `-name`, `-force`, `-package`, `-addr`. A `weave.json` in the working directory sets the same values as keys `schema`, `out`, `url` and `schemas`.
-
-Studio listens on the given address (localhost by default), and each API call needs the token in `X-Weave-Token`. It refuses Host headers that are not localhost or an IP address.
+Flags: `-schema` (default `./db`), `-out` (default `./migrations`), `-url` (default `$DATABASE_URL`), `-schemas` (extra database schemas for `pull`), `-name`, `-force`, `-package`. A `weave.json` in the working directory sets the same values as keys `schema`, `out`, `url` and `schemas`.
 
 ## Key-value
 
@@ -399,16 +395,6 @@ Applied versions live under the `weave:migrations` key. A run holds `weave:migra
 - bbolt and memory rewrite a whole collection on each write. Fine for small ones, slow for a hash with millions of fields.
 - bbolt keeps expired keys on disk until they are overwritten or deleted. They are never returned.
 - A Redis `Ring` is not supported: `Keys` would only see one shard.
-
-### kvstudio
-
-```bash
-kvstudio -store bolt:app.db
-kvstudio -store redis://localhost:6379/0
-kvstudio -store cluster:redis://localhost:7000?addr=localhost:7001&addr=localhost:7002
-```
-
-It serves on `127.0.0.1:4984` (`-addr`) and prints a one-time token URL. It shows keys as a tree grouped on `:`, creates and edits every type, sets TTLs and deletes keys, and on Redis and Valkey has a console for raw commands. Memory is refused, since nothing else could read it. The same token and Host rules as `weave studio` apply.
 
 ## Testing
 

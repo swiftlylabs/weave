@@ -52,12 +52,6 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: npm
-          cache-dependency-path: studio/package-lock.json
 
       - name: Start a Redis cluster
         run: |
@@ -76,7 +70,7 @@ jobs:
 
       - name: Fuzz
         run: |
-          for target in FuzzKVDifferential FuzzKVCodec FuzzStudioAPI FuzzSqlPlaceholders FuzzParseField FuzzNormalizeType FuzzNormalizeDefault FuzzSchemaJSON FuzzEnumArrayRoundTrip; do
+          for target in FuzzKVDifferential FuzzKVCodec FuzzSqlPlaceholders FuzzParseField FuzzNormalizeType FuzzNormalizeDefault FuzzSchemaJSON FuzzEnumArrayRoundTrip; do
             go test -run='^$' -fuzz="^${target}\$" -fuzztime=30s ./tests/fuzz/ || exit 1
           done
 
@@ -88,13 +82,12 @@ jobs:
           path: tests/fuzz/testdata/fuzz/
           if-no-files-found: ignore
 
-      - name: Check the generated code, Studio pages and example migrations are current
+      - name: Check the generated code and example migrations are current
         run: |
-          (cd studio && npm ci && npm run build)
           go generate ./...
           if [ -n "$(git status --porcelain)" ]; then
             git --no-pager diff --stat
-            echo "::error::Generated files are out of date. Run 'go generate ./...' and 'npm run build' in studio/, then commit."
+            echo "::error::Generated files are out of date. Run 'go generate ./...', then commit."
             exit 1
           fi
           (cd example/postgres && go run ../../cmd/weave check)
