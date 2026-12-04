@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/swiftlylabs/weave/pg/schema"
 )
 
@@ -48,7 +50,7 @@ func (k *kit) studio(ctx context.Context, addr string) error {
 
 // studioHandler serves the page and a JSON API over the live database. Every API call needs the token printed at
 // start, and the Host header must name this machine, so other web pages cannot reach the database through it.
-func studioHandler(db schema.DB, schemas []string, token string) http.Handler {
+func studioHandler(db *pgxpool.Pool, schemas []string, token string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -103,12 +105,30 @@ func studioHandler(db schema.DB, schemas []string, token string) http.Handler {
 			}
 			orderBy = " ORDER BY " + strings.Join(quoted, ", ")
 		}
-		var total int64
-		if err := db.QueryRow(r.Context(), "SELECT count(*) FROM "+t.QName()).Scan(&total); err != nil {
+		where, args, err := filter(t, r.URL.Query())
+		if err != nil {
 			return nil, err
 		}
-		rows, err := jsonRows(r.Context(), db, "SELECT to_jsonb(t) FROM "+t.QName()+" t"+orderBy+" LIMIT $1 OFFSET $2", limit, max(offset, 0))
+		var total int64
+		if err := db.QueryRow(r.Context(), "SELECT count(*) FROM "+t.QName()+" t"+where, args...).Scan(&total); err != nil {
+			return nil, err
+		}
+		n := len(args)
+		rows, err := jsonRows(r.Context(), db, "SELECT to_jsonb(t) FROM "+t.QName()+" t"+where+orderBy+
+			fmt.Sprintf(" LIMIT $%d OFFSET $%d", n+1, n+2), append(args, limit, max(offset, 0))...)
 		return map[string]any{"rows": rows, "total": total}, err
+	}))
+	mux.HandleFunc("POST /api/sql", api(func(r *http.Request, s schema.Schema) (any, error) {
+		var body struct {
+			SQL string `json:"sql"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(&body); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(body.SQL) == "" {
+			return nil, errors.New("type a statement to run")
+		}
+		return runSQL(r.Context(), db, body.SQL)
 	}))
 	mux.HandleFunc("POST /api/rows", api(func(r *http.Request, s schema.Schema) (any, error) {
 		t, body, err := writeParams(r, s)
@@ -244,6 +264,77 @@ func jsonRows(ctx context.Context, db schema.DB, sql string, args ...any) ([]jso
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// filter turns the where (a column), op and value query parameters into a WHERE clause on alias t. A compared value is
+// cast to the column's type by jsonb_populate_record, as writes are, so user text never becomes SQL.
+func filter(t *schema.Table, q url.Values) (string, []any, error) {
+	col := q.Get("where")
+	if col == "" {
+		return "", nil, nil
+	}
+	if t.Column(col) == nil {
+		return "", nil, fmt.Errorf("no column %q", col)
+	}
+	c := "t." + schema.Quote(col)
+	switch op := q.Get("op"); op {
+	case "null":
+		return " WHERE " + c + " IS NULL", nil, nil
+	case "notnull":
+		return " WHERE " + c + " IS NOT NULL", nil, nil
+	case "like", "ilike":
+		return " WHERE " + c + "::text " + strings.ToUpper(op) + " $1", []any{q.Get("value")}, nil
+	case "=", "<>", "<", ">", "<=", ">=":
+		return fmt.Sprintf(" WHERE %s %s (SELECT %s FROM jsonb_populate_record(NULL::%s, $1))", c, op, schema.Quote(col), t.QName()),
+			[]any{map[string]any{col: q.Get("value")}}, nil
+	}
+	return "", nil, fmt.Errorf("unknown operator %q", q.Get("op"))
+}
+
+// maxResult caps the rows the SQL tab gets back. The statement itself still runs in full.
+const maxResult = 1000
+
+// runSQL runs what the user typed, over the simple protocol: it takes several statements in one call (Postgres runs
+// them in one implicit transaction) and returns every value as text, as psql prints it. Like pgAdmin, it answers with
+// the last statement's result.
+func runSQL(ctx context.Context, pool *pgxpool.Pool, sql string) (any, error) {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Release()
+	results := conn.Conn().PgConn().Exec(ctx, sql)
+	defer results.Close()
+	out := map[string]any{"columns": []string{}, "rows": [][]*string{}, "truncated": false, "tag": ""}
+	for results.NextResult() {
+		rr := results.ResultReader()
+		cols := []string{}
+		for _, f := range rr.FieldDescriptions() {
+			cols = append(cols, f.Name)
+		}
+		rows := [][]*string{}
+		truncated := false
+		for rr.NextRow() {
+			if len(rows) == maxResult {
+				truncated = true
+				continue
+			}
+			row := make([]*string, len(cols))
+			for i, b := range rr.Values() {
+				if b != nil {
+					s := string(b)
+					row[i] = &s
+				}
+			}
+			rows = append(rows, row)
+		}
+		tag, err := rr.Close()
+		if err != nil {
+			return nil, err
+		}
+		out = map[string]any{"columns": cols, "rows": rows, "truncated": truncated, "tag": tag.String()}
+	}
+	return out, results.Close()
 }
 
 func cmpErr(err error, msg string) error {

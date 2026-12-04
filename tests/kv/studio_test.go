@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -207,4 +208,103 @@ func TestStudioKeysAndValues(t *testing.T) {
 			t.Fatalf("base64 values are stored as bytes: %v", got)
 		}
 	})
+}
+
+// Every per-type change the page makes goes through /api/op, on every store.
+func TestStudioOps(t *testing.T) {
+	stores(t, func(t *testing.T, s kv.Store) {
+		ctx := context.Background()
+		h := studio.Handler(s, token)
+		txt := func(v string) map[string]string { return map[string]string{"enc": "text", "v": v} }
+		for _, b := range []map[string]any{
+			{"key": "op:h", "op": "hset", "field": "a", "value": txt("1")},
+			{"key": "op:h", "op": "hset", "field": "b", "value": txt("2")},
+			{"key": "op:h", "op": "hdel", "field": "a"},
+			{"key": "op:s", "op": "sadd", "value": txt("x")},
+			{"key": "op:s", "op": "sadd", "value": txt("y")},
+			{"key": "op:s", "op": "srem", "value": txt("x")},
+			{"key": "op:z", "op": "zadd", "value": txt("m"), "score": 1.5},
+			{"key": "op:z", "op": "zadd", "value": txt("m"), "score": 3},
+			{"key": "op:l", "op": "rpush", "value": txt("b")},
+			{"key": "op:l", "op": "lpush", "value": txt("a")},
+			{"key": "op:l", "op": "rpush", "value": txt("c")},
+			{"key": "op:l", "op": "rpop"},
+			{"key": "op:x", "op": "xadd", "fields": map[string]any{"f": txt("v")}},
+			{"key": "op:h", "op": "expire", "ttlSeconds": 60},
+			{"key": "op:s", "op": "expire", "ttlSeconds": 60},
+			{"key": "op:s", "op": "expire", "ttlSeconds": 0},
+		} {
+			if code := call(t, h, "POST", "/api/op", "", token, b, nil); code != 200 {
+				t.Fatalf("%v: %d", b, code)
+			}
+		}
+		if m, _ := s.HGetAll(ctx, "op:h"); len(m) != 1 || string(m["b"]) != "2" {
+			t.Fatalf("hash: %v", m)
+		}
+		if m, _ := s.SMembers(ctx, "op:s"); len(m) != 1 || string(m[0]) != "y" {
+			t.Fatalf("set: %q", m)
+		}
+		if score, _ := s.ZScore(ctx, "op:z", []byte("m")); score != 3 {
+			t.Fatalf("zadd updates the score: %v", score)
+		}
+		if l, _ := s.LRange(ctx, "op:l", 0, -1); len(l) != 2 || string(l[0]) != "a" || string(l[1]) != "b" {
+			t.Fatalf("list: %q", l)
+		}
+		if n, _ := s.StreamLen(ctx, "op:x"); n != 1 {
+			t.Fatalf("stream: %d", n)
+		}
+		if ttl, _ := s.TTL(ctx, "op:h"); ttl <= 0 {
+			t.Fatalf("expire sets a ttl: %v", ttl)
+		}
+		if ttl, _ := s.TTL(ctx, "op:s"); ttl >= 0 {
+			t.Fatalf("expire 0 clears the ttl: %v", ttl)
+		}
+		for _, b := range []map[string]any{
+			{"key": "op:h", "op": "nope"},
+			{"key": "", "op": "sadd", "value": txt("x")},
+			{"key": "op:s", "op": "hset", "field": "a", "value": txt("1")},
+			{"key": "op:x", "op": "xadd"},
+			{"key": "missing", "op": "expire", "ttlSeconds": 5},
+			{"key": "op:h", "op": "expire", "ttlSeconds": -1},
+		} {
+			if code := call(t, h, "POST", "/api/op", "", token, b, nil); code != http.StatusBadRequest {
+				t.Fatalf("%v is refused: %d", b, code)
+			}
+		}
+	})
+}
+
+// consoleStore stands in for a Redis store: it records the command and answers with reply.
+type consoleStore struct {
+	kv.Store
+	args  []any
+	reply any
+}
+
+func (c *consoleStore) Do(_ context.Context, args ...any) (any, error) {
+	c.args = args
+	return c.reply, nil
+}
+
+func TestStudioConsole(t *testing.T) {
+	c := &consoleStore{Store: memory.New(), reply: []any{"a", int64(2), []any{"b", nil}, map[any]any{"k": "v"}}}
+	h := studio.Handler(c, token)
+	var out map[string]string
+	if code := call(t, h, "POST", "/api/command", "", token, map[string]string{"command": `SET "a b" 'c "d' "x\"y\n" ""`}, &out); code != 200 {
+		t.Fatalf("command: %d %v", code, out)
+	}
+	if got := fmt.Sprintf("%q", c.args); got != `["SET" "a b" "c \"d" "x\"y\n" ""]` {
+		t.Fatalf("arguments are split as redis-cli does: %s", got)
+	}
+	if want := "1) \"a\"\n2) (integer) 2\n3) 1) \"b\"\n   2) (nil)\n4) 1) \"k\"\n   2) \"v\""; out["out"] != want {
+		t.Fatalf("reply:\n%s\nwant:\n%s", out["out"], want)
+	}
+	for _, cmd := range []string{`SET "a`, "  ", "subscribe news"} {
+		if code := call(t, h, "POST", "/api/command", "", token, map[string]string{"command": cmd}, nil); code != http.StatusBadRequest {
+			t.Fatalf("%q is refused: %d", cmd, code)
+		}
+	}
+	if code := call(t, studio.Handler(memory.New(), token), "POST", "/api/command", "", token, map[string]string{"command": "PING"}, nil); code != http.StatusBadRequest {
+		t.Fatalf("a store without raw commands refuses the console: %d", code)
+	}
 }

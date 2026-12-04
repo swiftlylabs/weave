@@ -129,6 +129,15 @@ func (s *Store) Keys(ctx context.Context, prefix string) ([]string, error) {
 	return slices.Compact(out), nil
 }
 
+// Do runs one raw command, for kv/studio's console. A nil reply is nil, not an error.
+func (s *Store) Do(ctx context.Context, args ...any) (any, error) {
+	v, err := s.c.Do(ctx, args...).Result()
+	if errors.Is(err, goredis.Nil) {
+		return nil, nil
+	}
+	return v, err
+}
+
 func (s *Store) Expire(ctx context.Context, key string, ttl time.Duration) (bool, error) {
 	if ttl > 0 {
 		return s.c.PExpire(ctx, key, ttl).Result()

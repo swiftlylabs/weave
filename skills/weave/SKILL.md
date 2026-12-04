@@ -288,7 +288,7 @@ Things that go to hand-written SQL in a migration, not generated: removing or re
 | `weave pull -package db` | reads the database and writes `schema.go`, `weave_gen.go` and `meta/0000_snapshot.json` as the baseline for `generate`; refuses to overwrite an existing `schema.go` |
 | `weave check` | fails on snapshot and migration drift, two branches that both generated the next migration, or schema changes not in any migration; for CI |
 | `weave up` | rewrites snapshots in the current format |
-| `weave studio [-addr 127.0.0.1:4983]` | local web UI to browse, sort, add, edit and delete rows; prints a one-time token URL |
+| `weave studio [-addr 127.0.0.1:4983]` | local pgAdmin-style web UI: browse, filter, sort and edit rows, view table structure, run SQL; prints a one-time token URL |
 
 Flags: `-schema` (default `./db`), `-out` (default `./migrations`), `-url` (default `$DATABASE_URL`), `-schemas` (extra database schemas for `pull` and `studio`), `-name`, `-force`, `-package`, `-addr`. A `weave.json` in the working directory sets the same values as keys `schema`, `out`, `url` and `schemas`.
 
@@ -408,7 +408,7 @@ kvstudio -store redis://localhost:6379/0
 kvstudio -store cluster:redis://localhost:7000?addr=localhost:7001&addr=localhost:7002
 ```
 
-It serves on `127.0.0.1:4984` (`-addr`) and prints a one-time token URL. It lists keys by prefix, shows and edits every type, sets TTLs and deletes keys. Memory is refused, since nothing else could read it. The same token and Host rules as `weave studio` apply.
+It serves on `127.0.0.1:4984` (`-addr`) and prints a one-time token URL. It shows keys as a tree grouped on `:`, creates and edits every type, sets TTLs and deletes keys, and on Redis and Valkey has a console for raw commands. Memory is refused, since nothing else could read it. The same token and Host rules as `weave studio` apply.
 
 ## Testing
 

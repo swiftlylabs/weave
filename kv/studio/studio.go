@@ -9,9 +9,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -129,6 +133,42 @@ func Handler(s kv.Store, token string) http.Handler {
 	mux.HandleFunc("DELETE /api/key", api(func(ctx context.Context, r *http.Request) (any, int, error) {
 		err := s.Delete(ctx, r.URL.Query().Get("key"))
 		return map[string]bool{"ok": err == nil}, 0, err
+	}))
+	mux.HandleFunc("POST /api/op", api(func(ctx context.Context, r *http.Request) (any, int, error) {
+		var body opBody
+		if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(&body); err != nil {
+			return nil, 0, err
+		}
+		err := apply(ctx, s, body)
+		return map[string]bool{"ok": err == nil}, 0, err
+	}))
+	mux.HandleFunc("POST /api/command", api(func(ctx context.Context, r *http.Request) (any, int, error) {
+		c, ok := s.(commander)
+		if !ok {
+			return nil, 0, errors.New("weave: the console needs a Redis or Valkey store")
+		}
+		var body struct {
+			Command string `json:"command"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(&body); err != nil {
+			return nil, 0, err
+		}
+		args, err := splitArgs(body.Command)
+		if err != nil || len(args) == 0 {
+			return nil, 0, cmpErr(err, "weave: type a command")
+		}
+		switch strings.ToUpper(args[0]) {
+		case "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "MONITOR", "SYNC", "PSYNC":
+			return nil, 0, fmt.Errorf("weave: %s keeps the connection open, so the console cannot run it", args[0])
+		}
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // a blocking command must not hold a connection forever
+		defer cancel()
+		anyArgs := make([]any, len(args))
+		for i, a := range args {
+			anyArgs[i] = a
+		}
+		out, err := c.Do(ctx, anyArgs...)
+		return map[string]string{"out": format(out)}, 0, err
 	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, err := net.SplitHostPort(r.Host)
@@ -256,6 +296,182 @@ func read(ctx context.Context, s kv.Store, key string) (*Value, error) {
 		out.V = entries
 	}
 	return out, nil
+}
+
+// commander is a store that runs raw commands. kv/redis is one, so the console works on Redis and Valkey only.
+type commander interface {
+	Do(ctx context.Context, args ...any) (any, error)
+}
+
+// opBody is one change to a key: op names it, and the other fields are the ones that op reads.
+type opBody struct {
+	Key        string             `json:"key"`
+	Op         string             `json:"op"`
+	Field      string             `json:"field"`
+	Value      Encoded            `json:"value"`
+	Score      float64            `json:"score"`
+	Fields     map[string]Encoded `json:"fields"`
+	TTLSeconds int64              `json:"ttlSeconds"`
+}
+
+func apply(ctx context.Context, s kv.Store, b opBody) error {
+	if b.Key == "" {
+		return errors.New("weave: a key is needed")
+	}
+	v, err := decode(b.Value)
+	if err != nil {
+		return err
+	}
+	switch b.Op {
+	case "hset":
+		return s.HSet(ctx, b.Key, map[string][]byte{b.Field: v})
+	case "hdel":
+		return s.HDel(ctx, b.Key, b.Field)
+	case "sadd":
+		return s.SAdd(ctx, b.Key, v)
+	case "srem":
+		return s.SRem(ctx, b.Key, v)
+	case "zadd":
+		return s.ZAdd(ctx, b.Key, kv.ZMember{Member: v, Score: b.Score})
+	case "zrem":
+		return s.ZRem(ctx, b.Key, v)
+	case "lpush":
+		return s.LPush(ctx, b.Key, v)
+	case "rpush":
+		return s.RPush(ctx, b.Key, v)
+	case "lpop":
+		_, err := s.LPop(ctx, b.Key)
+		return err
+	case "rpop":
+		_, err := s.RPop(ctx, b.Key)
+		return err
+	case "xadd":
+		if len(b.Fields) == 0 {
+			return errors.New("weave: a stream entry needs at least one field")
+		}
+		fields := map[string][]byte{}
+		for f, e := range b.Fields {
+			if fields[f], err = decode(e); err != nil {
+				return err
+			}
+		}
+		_, err := s.Append(ctx, b.Key, fields)
+		return err
+	case "expire":
+		if b.TTLSeconds < 0 || b.TTLSeconds > math.MaxInt64/int64(time.Second) {
+			return errors.New("weave: ttlSeconds must be 0 (no expiry) or a positive number of seconds")
+		}
+		ok, err := s.Expire(ctx, b.Key, time.Duration(b.TTLSeconds)*time.Second)
+		if err == nil && !ok {
+			err = errors.New("weave: no such key")
+		}
+		return err
+	}
+	return fmt.Errorf("weave: unknown op %q", b.Op)
+}
+
+// splitArgs splits a console line as redis-cli does: on spaces, with "double quotes" (\n, \t, \r, \" and \\ escapes)
+// or 'single quotes' around arguments that hold spaces.
+func splitArgs(line string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	in := false
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; c {
+		case ' ', '\t', '\n', '\r':
+			if in {
+				args = append(args, cur.String())
+				cur.Reset()
+				in = false
+			}
+		case '"', '\'':
+			in = true
+			j := i + 1
+			for ; j < len(line) && line[j] != c; j++ {
+				e := line[j]
+				if c == '"' && e == '\\' && j+1 < len(line) {
+					j++
+					e = map[byte]byte{'n': '\n', 't': '\t', 'r': '\r'}[line[j]]
+					if e == 0 {
+						e = line[j]
+					}
+				}
+				cur.WriteByte(e)
+			}
+			if j == len(line) {
+				return nil, errors.New("weave: unterminated quote")
+			}
+			i = j
+		default:
+			in = true
+			cur.WriteByte(c)
+		}
+	}
+	if in {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
+// format prints a reply the way redis-cli does.
+func format(v any) string {
+	switch v := v.(type) {
+	case nil:
+		return "(nil)"
+	case string:
+		if strings.Contains(v, "\n") { // INFO, CLIENT LIST and the like: redis-cli prints these as they are
+			return strings.ReplaceAll(v, "\r\n", "\n")
+		}
+		return strconv.Quote(v)
+	case int64:
+		return "(integer) " + strconv.FormatInt(v, 10)
+	case float64:
+		return "(double) " + strconv.FormatFloat(v, 'g', -1, 64)
+	case bool:
+		return "(" + strconv.FormatBool(v) + ")"
+	case error:
+		return "(error) " + v.Error()
+	case map[any]any:
+		// RESP3 maps: shown as key, value pairs, sorted so the output is stable.
+		keys := make([]any, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		slices.SortFunc(keys, func(a, b any) int { return strings.Compare(fmt.Sprint(a), fmt.Sprint(b)) })
+		flat := make([]any, 0, 2*len(v))
+		for _, k := range keys {
+			flat = append(flat, k, v[k])
+		}
+		return format(flat)
+	case []any:
+		if len(v) == 0 {
+			return "(empty array)"
+		}
+		var b strings.Builder
+		for i, e := range v {
+			prefix := strconv.Itoa(i+1) + ") "
+			for j, line := range strings.Split(format(e), "\n") {
+				if i > 0 || j > 0 {
+					b.WriteByte('\n')
+				}
+				if j == 0 {
+					b.WriteString(prefix)
+				} else {
+					b.WriteString(strings.Repeat(" ", len(prefix)))
+				}
+				b.WriteString(line)
+			}
+		}
+		return b.String()
+	}
+	return fmt.Sprint(v)
+}
+
+func cmpErr(err error, msg string) error {
+	if err != nil {
+		return err
+	}
+	return errors.New(msg)
 }
 
 func encodeAll(bs [][]byte) []Encoded {

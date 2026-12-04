@@ -27,6 +27,7 @@ go install github.com/swiftlylabs/weave/cmd/weave@latest   # the CLI (or downloa
 | `kv/memory`, `kv/bolt`, `kv/redis` | The stores. `kv/redis` serves Redis and Valkey: single node, sentinel or cluster. |
 | `kv/studio`        | The browser UI and JSON API behind `cmd/kvstudio`.                                            |
 | `cmd/kvstudio`     | A browser UI over one bbolt or Redis store.                                                   |
+| `studio`           | Source of both studio pages: React with [Kumiko](https://kumiko.swiftlylabs.net) components. `npm ci && npm run build` there writes `kv/studio/studio.html` and `cmd/weave/studio.html`, which are committed so Go users need no Node. |
 | `tests`            | External tests, mirroring the package layout.                                                 |
 | `skills/weave`     | A skill that teaches coding agents to use weave.                                              |
 | `example/postgres` | A schema package, generated migrations, inserts, upserts, filters, relations and aggregates.  |
@@ -375,7 +376,7 @@ err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 | `weave pull -package db` | Reads the database and writes `schema.go`, `weave_gen.go` and a baseline snapshot, so `generate` continues from what the database has. Never overwrites `schema.go`. |
 | `weave check`    | Fails when snapshots and migrations disagree, when two branches both generated the next migration, or when the schema package has changes no migration holds. For CI. |
 | `weave up`       | Rewrites snapshots in the current snapshot format.                                            |
-| `weave studio`   | A local web UI to browse, sort, add, edit and delete rows, at `http://127.0.0.1:4983`.         |
+| `weave studio`   | A local pgAdmin-style web UI at `http://127.0.0.1:4983`: a schema tree; per table, Browse (filter, sort, page, edit cells in place, insert and delete rows) and Structure (columns, keys, indexes, foreign keys, checks); and a SQL tab that runs any statement. |
 
 Flags: `-schema` (default `./db`), `-out` (default `./migrations`), `-url` (default `$DATABASE_URL`), `-schemas` (extra database schemas for `pull` and `studio`), `-name` (migration name for `generate`), `-force` (apply data-losing changes without asking, for `push`), `-package` (package name for `pull`, default `db`), `-addr` (listen address for `studio`, default `127.0.0.1:4983`). A `weave.json` in the working directory sets the same keys:
 
@@ -403,7 +404,7 @@ err = pg.Rollback(ctx, pool, migrations, 1)    // runs the newest applied migrat
 
 Every migration and push takes one PostgreSQL advisory lock, so replicas starting together apply each change once. `schema.Push(ctx, pool, db.Schema, false)` does what `weave push` does from code, which suits tests; it refuses to drop data unless the last argument is true.
 
-`weave studio` listens on `127.0.0.1:4983` by default (`-addr` changes it) and prints a URL with a one-time token. API calls without the token, or with a Host header that is not localhost or an IP address, are refused.
+`weave studio` listens on `127.0.0.1:4983` by default (`-addr` changes it) and prints a URL with a one-time token. API calls without the token, or with a Host header that is not localhost or an IP address, are refused. The SQL tab runs whatever is typed with the connection's rights, so treat the URL like the database password.
 
 Introspection reads tables, columns, primary keys, unique constraints, checks, indexes (including partial and expression indexes, with their `DESC` and `NULLS` ordering), foreign keys and enums in the current schema. It does not read views, materialized views, triggers or policies: `push` neither creates nor drops those, so keep them in migrations.
 
@@ -510,7 +511,7 @@ Redis and Valkey deliver to any client. Memory and bbolt deliver only to subscri
 
 ### Key-value studio
 
-`cmd/kvstudio` is a local web UI over one store. It lists keys by prefix, shows a key of any type, edits and creates string values with an optional TTL, and deletes keys. Other types are read-only in the UI.
+`cmd/kvstudio` is a local web UI over one store. It shows keys as a tree grouped on `:`, creates keys of every type, edits them (hash fields, set and sorted-set members and scores, list pushes and pops, stream appends, strings), sets or clears any key's TTL, and deletes keys. On Redis and Valkey a Console tab runs raw commands as `redis-cli` does; it refuses commands that hold the connection open, such as `SUBSCRIBE` and `MONITOR`.
 
 ```bash
 go run ./cmd/kvstudio -store bolt:app.db

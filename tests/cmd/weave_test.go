@@ -300,6 +300,25 @@ func TestStudio(t *testing.T) {
 	if code != 200 || page["total"] != float64(1) {
 		t.Fatalf("rows: %d %v", code, page)
 	}
+	for q, want := range map[string]float64{"where=body&op=ilike&value=%25DIT%25": 1, "where=id&op=%3E&value=1": 0, "where=id&op=%3D&value=1": 1, "where=meta&op=notnull": 1, "where=tags&op=null": 0} {
+		if code, page := call("GET", "/api/rows?table=notes&"+q, "", nil, token); code != 200 || page["total"] != want {
+			t.Fatalf("filter %s: %d %v", q, code, page)
+		}
+	}
+	for _, q := range []string{"where=nope&op=%3D&value=1", "where=id&op=drop&value=1", "where=id&op=%3D&value=abc"} {
+		if code, _ := call("GET", "/api/rows?table=notes&"+q, "", nil, token); code != 400 {
+			t.Fatalf("filter %s is refused: %d", q, code)
+		}
+	}
+	if code, res := call("POST", "/api/sql", "", map[string]any{"sql": "SELECT id, body, NULL AS nothing FROM notes"}, token); code != 200 || fmt.Sprint(res["columns"]) != "[id body nothing]" || fmt.Sprint(res["rows"]) != "[[1 edited <nil>]]" || res["tag"] != "SELECT 1" {
+		t.Fatalf("sql select: %d %v", code, res)
+	}
+	if code, res := call("POST", "/api/sql", "", map[string]any{"sql": "SELECT 1; UPDATE notes SET body = 'via sql'"}, token); code != 200 || res["tag"] != "UPDATE 1" {
+		t.Fatalf("sql update: %d %v", code, res)
+	}
+	if code, res := call("POST", "/api/sql", "", map[string]any{"sql": "SELEC nope"}, token); code != 400 || !strings.Contains(fmt.Sprint(res["error"]), "syntax") {
+		t.Fatalf("a bad statement is a 400 with the database error: %d %v", code, res)
+	}
 	if code, _ := call("DELETE", "/api/rows?table=notes", "", map[string]any{"key": map[string]any{"id": 1}}, token); code != 200 {
 		t.Fatalf("delete: %d", code)
 	}

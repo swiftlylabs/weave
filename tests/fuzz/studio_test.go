@@ -24,6 +24,10 @@ func FuzzStudioAPI(f *testing.F) {
 	f.Add("PUT", "/api/key", `{"key":"a","value":{"enc":"text","v":"x"},"ttlSeconds":5}`, "127.0.0.1", true)
 	f.Add("PUT", "/api/key", `{"key":"a","value":{"enc":"base64","v":"!!"}}`, "127.0.0.1", true)
 	f.Add("DELETE", "/api/key?key=a", "", "127.0.0.1", true)
+	f.Add("POST", "/api/op", `{"key":"h","op":"hset","field":"f","value":{"enc":"text","v":"x"}}`, "127.0.0.1", true)
+	f.Add("POST", "/api/op", `{"key":"a","op":"xadd","fields":{"f":{"enc":"base64","v":"/w=="}}}`, "127.0.0.1", true)
+	f.Add("POST", "/api/op", `{"key":"a","op":"expire","ttlSeconds":9223372036}`, "127.0.0.1", true)
+	f.Add("POST", "/api/command", `{"command":"GET \"a"}`, "127.0.0.1", true)
 	f.Add("GET", "/", "", "evil.example", false)
 	f.Add("GET", "/api/keys", "", "127.0.0.1", false)
 	f.Fuzz(func(t *testing.T, method, target, body, host string, withToken bool) {
