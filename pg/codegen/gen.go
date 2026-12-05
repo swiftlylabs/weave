@@ -21,7 +21,6 @@ const (
 	schemaPath = "github.com/swiftlylabs/weave/pg/schema"
 )
 
-// Generate writes weave_gen.go for the package in dir and returns its path.
 func Generate(dir string) (string, error) {
 	p, err := Load(dir)
 	if err != nil {
@@ -197,6 +196,9 @@ func Pull(s schema.Schema, pkgName string) ([]byte, error) {
 			if c.Default != "" {
 				tag += fmt.Sprintf(" default:%q", c.Default)
 			}
+			if c.Generated != "" {
+				tag += fmt.Sprintf(" generated:%q", c.Generated)
+			}
 			for _, fk := range t.ForeignKeys {
 				if tagFK(t, fk) && fk.Columns[0] == c.Name {
 					tag += fmt.Sprintf(" references:%q", strings.Join([]string{schema.Key(fk.RefSchema, fk.RefTable), fk.RefColumns[0]}, "."))
@@ -250,7 +252,6 @@ func indexes(ix []schema.Index, unique bool) []namedGroup {
 	return out
 }
 
-// Multi-column groups list their columns in table order, which is the order the tags rebuild them in.
 func groupOpts(opt, single, col string, gs []namedGroup) []string {
 	var out []string
 	for _, g := range gs {

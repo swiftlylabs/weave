@@ -20,12 +20,9 @@ type Migration struct {
 const (
 	stateKey = "weave:migrations"
 	lockKey  = "weave:migrations:lock"
-	// shortcut: a run longer than lockTTL can overlap with another runner, raise it if migrations rewrite huge keyspaces.
-	lockTTL = 5 * time.Minute
+	lockTTL  = 5 * time.Minute
 )
 
-// Migrate runs every Up not yet recorded, in version order. A key-value store has no transactions, so an Up that fails
-// halfway leaves its partial writes behind: write each Up so that running it again is safe.
 func Migrate(ctx context.Context, s Store, ms []Migration) error {
 	if err := checkMigrations(ms); err != nil {
 		return err

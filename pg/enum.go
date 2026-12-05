@@ -7,10 +7,6 @@ import (
 	"strings"
 )
 
-// Enum arrays: a Go slice of a named string type (such as []Role for a role[] column) has no pgx codec, because the
-// enum's array type is unknown to the connection. Such values travel as PostgreSQL's text form, {"a","b"}, which
-// PostgreSQL reads as the array type the column or operator expects, and come back the same way.
-
 func isEnumSlice(t reflect.Type) bool {
 	return t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.String && t.Elem().Name() != "" && t.Elem() != reflect.TypeFor[string]()
 }
@@ -103,8 +99,6 @@ func scanDest(v reflect.Value) any {
 	return v.Addr().Interface()
 }
 
-// parseBinaryArray reads PostgreSQL's binary array format, which pgx uses for known array types such as text[]:
-// ndim, a has-null flag, the element OID, then per dimension its length and lower bound, then length-prefixed elements.
 func parseBinaryArray(b []byte) ([]string, error) {
 	be := binary.BigEndian
 	if len(b) < 12 {

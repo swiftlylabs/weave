@@ -19,8 +19,6 @@ type ZMember struct {
 	Score  float64
 }
 
-// Store is a key-value database with Redis's data types. A ttl of 0 or less means no expiry. Keys returns live keys in
-// sorted order. Empty hashes, sets, sorted sets and lists disappear, and using a key of another type is ErrWrongType.
 type Store interface {
 	Get(ctx context.Context, key string) ([]byte, error)
 	GetMany(ctx context.Context, keys ...string) ([][]byte, error)
@@ -89,8 +87,6 @@ type Subscription interface {
 	Close() error
 }
 
-// Bus is publish/subscribe. It is separate from Store because not every store can offer it: memory and bolt deliver
-// only within the process that holds the store, Redis and Valkey deliver to every client.
 type Bus interface {
 	Publish(ctx context.Context, channel string, msg []byte) (int64, error)
 	Subscribe(ctx context.Context, channels ...string) (Subscription, error)

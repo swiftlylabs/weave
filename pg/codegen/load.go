@@ -30,9 +30,9 @@ type Package struct {
 }
 
 type Table struct {
-	Type      string // Go struct name
-	Var       string // generated variable name
-	Name      string // "users" or "app.users"
+	Type      string
+	Var       string
+	Name      string
 	Columns   []Column
 	Relations []Relation
 }
@@ -48,8 +48,6 @@ type Relation struct {
 	Target string
 }
 
-// Load reads the Go package in dir and turns every //weave:table struct and //weave:enum type into a schema.
-// The generated file is left out while loading, so a stale one never gets in the way.
 func Load(dir string) (*Package, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -74,7 +72,6 @@ func Load(dir string) (*Package, error) {
 		return nil, fmt.Errorf("weave: expected one package in %s, found %d", dir, len(pkgs))
 	}
 	pkg := pkgs[0]
-	// Type errors are expected while the generated file is blanked (code using Users.ID); list and syntax errors are not.
 	for _, e := range pkg.Errors {
 		if e.Kind != packages.TypeError {
 			return nil, fmt.Errorf("weave: loading %s: %s", dir, e.Msg)
@@ -241,7 +238,10 @@ func (p *Package) table(goName, name string, obj *types.TypeName, tables map[str
 			if ft.Identity && !slices.Contains([]string{"smallint", "integer", "bigint"}, typ) {
 				return fmt.Errorf("weave: %s.%s: identity needs an integer column, not %s", goName, f.Name(), typ)
 			}
-			st.Columns = append(st.Columns, schema.Column{Name: ft.Column, Type: typ, NotNull: !nullable || ft.PK, Default: ft.Default, Identity: ft.Identity})
+			if ft.Generated != "" && (ft.Default != "" || ft.Identity) {
+				return fmt.Errorf("weave: %s.%s: a generated column cannot have a default or identity", goName, f.Name())
+			}
+			st.Columns = append(st.Columns, schema.Column{Name: ft.Column, Type: typ, NotNull: !nullable || ft.PK, Default: ft.Default, Identity: ft.Identity, Generated: ft.Generated})
 			t.Columns = append(t.Columns, Column{Field: f.Name(), Column: ft.Column, GoType: goType})
 			if ft.PK {
 				st.PrimaryKey = append(st.PrimaryKey, ft.Column)
@@ -321,7 +321,7 @@ func checkForeignKeys(s schema.Schema) error {
 		for _, fk := range t.ForeignKeys {
 			ref := s.Table(fk.RefSchema, fk.RefTable)
 			if ref == nil {
-				continue // a table weave does not manage
+				continue
 			}
 			if slices.ContainsFunc(fk.RefColumns, func(c string) bool { return ref.Column(c) == nil }) {
 				return fmt.Errorf("weave: %s.%s references %s.%s, which has no such column", t.Key(), fk.Columns[0], ref.Key(), fk.RefColumns[0])
@@ -361,7 +361,6 @@ func sqlType(t types.Type, enums map[*types.TypeName]string) (string, bool, type
 		typ, _, goType, err := sqlType(p.Elem(), enums)
 		return typ, true, goType, err
 	}
-	// An alias is looked up by its own name first: json.RawMessage is an alias in newer Go releases.
 	for _, obj := range []*types.TypeName{aliasObj(t), namedObj(types.Unalias(t))} {
 		if obj == nil {
 			continue

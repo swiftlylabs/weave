@@ -47,7 +47,6 @@ func main() {
 
 	a, b, s := db.Authors, db.Books, db.Shelves
 	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-		// Upserts keep the example safe to run twice.
 		authors, err := pg.Insert(tx, a).
 			Values(db.Author{Name: "Ursula K. Le Guin"}, db.Author{Name: "Frank Herbert"}).
 			OnConflict(a.Name).DoUpdate(pg.SetExpr(a.Name, pg.Excluded(a.Name))).

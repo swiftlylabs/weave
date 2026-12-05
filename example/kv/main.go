@@ -10,6 +10,7 @@ import (
 
 	"github.com/swiftlylabs/weave/kv"
 	"github.com/swiftlylabs/weave/kv/bolt"
+	"github.com/swiftlylabs/weave/kv/etcd"
 	"github.com/swiftlylabs/weave/kv/memory"
 	"github.com/swiftlylabs/weave/kv/redis"
 )
@@ -76,6 +77,8 @@ func open() (kv.Store, error) {
 		return memory.New(), nil
 	case strings.HasPrefix(url, "bolt:"):
 		return bolt.Open(strings.TrimPrefix(url, "bolt:"))
+	case strings.HasPrefix(url, "etcd://"), strings.HasPrefix(url, "etcds://"):
+		return etcd.Open(url)
 	default:
 		return redis.Open(url)
 	}

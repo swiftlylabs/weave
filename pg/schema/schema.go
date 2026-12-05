@@ -12,15 +12,12 @@ import (
 
 const Version = 1
 
-// Schema is a database schema as weave sees it: the snapshot format, the result of loading Go structs and of
-// introspecting a live database. A table or enum with an empty Schema lives in the connection's current schema.
 type Schema struct {
-	Version int     `json:"version"`
-	ID      string  `json:"id,omitempty"`
-	PrevID  string  `json:"prevId,omitempty"`
-	Enums   []Enum  `json:"enums"`
-	Tables  []Table `json:"tables"`
-	// Unmanaged lists objects introspection saw that push leaves alone: views, triggers, policies. Never snapshotted.
+	Version   int      `json:"version"`
+	ID        string   `json:"id,omitempty"`
+	PrevID    string   `json:"prevId,omitempty"`
+	Enums     []Enum   `json:"enums"`
+	Tables    []Table  `json:"tables"`
 	Unmanaged []string `json:"-"`
 }
 
@@ -34,7 +31,7 @@ type Table struct {
 	Name        string       `json:"name"`
 	Columns     []Column     `json:"columns"`
 	PrimaryKey  []string     `json:"primaryKey,omitempty"`
-	PKName      string       `json:"primaryKeyName,omitempty"` // empty means <table>_pkey
+	PKName      string       `json:"primaryKeyName,omitempty"`
 	Uniques     []Constraint `json:"uniques,omitempty"`
 	Indexes     []Index      `json:"indexes,omitempty"`
 	ForeignKeys []ForeignKey `json:"foreignKeys,omitempty"`
@@ -42,11 +39,12 @@ type Table struct {
 }
 
 type Column struct {
-	Name     string `json:"name"`
-	Type     string `json:"type"`
-	NotNull  bool   `json:"notNull,omitempty"`
-	Default  string `json:"default,omitempty"`
-	Identity bool   `json:"identity,omitempty"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	NotNull   bool   `json:"notNull,omitempty"`
+	Default   string `json:"default,omitempty"`
+	Identity  bool   `json:"identity,omitempty"`
+	Generated string `json:"generated,omitempty"`
 }
 
 type Constraint struct {
@@ -139,19 +137,20 @@ type Field struct {
 	Skip       bool
 	PK         bool
 	Identity   bool
-	Unique     []string // constraint group names; "" is a constraint of its own
-	Index      []string // index group names; "" is an index of its own
-	UIndex     []string // unique index group names, for unique indexes that are not constraints
+	Unique     []string
+	Index      []string
+	UIndex     []string
 	Type       string
 	Default    string
-	References string // "table.column" or "schema.table.column"
+	Generated  string
+	References string
 	OnDelete   string
 	OnUpdate   string
 	Rel        string
 }
 
 func ParseField(goName string, tag reflect.StructTag) (Field, error) {
-	f := Field{Type: tag.Get("dbtype"), Default: tag.Get("default"), References: tag.Get("references"), Rel: tag.Get("rel")}
+	f := Field{Type: tag.Get("dbtype"), Default: tag.Get("default"), Generated: strings.TrimSpace(tag.Get("generated")), References: tag.Get("references"), Rel: tag.Get("rel")}
 	db, _ := tag.Lookup("db")
 	if db == "-" {
 		f.Skip = true
@@ -227,8 +226,6 @@ var typeAliases = map[string]string{
 	"varchar": "character varying", "char": "character", "decimal": "numeric",
 }
 
-// NormalizeType spells a column type the way PostgreSQL's format_type does, so a type from a tag compares equal to
-// the same type read back from the database: int4 is integer, timestamptz is timestamp with time zone.
 func NormalizeType(t string) string {
 	if strings.Contains(t, `"`) {
 		return strings.TrimSpace(t)
@@ -269,8 +266,6 @@ func NormalizeType(t string) string {
 
 var trailingCast = regexp.MustCompile(`::[a-z_ ]+(\([0-9, ]*\))?(\[\])*$`)
 
-// NormalizeDefault drops the casts PostgreSQL adds when it stores a default ('x'::text is 'x'), so defaults from
-// tags and from the database compare equal.
 func NormalizeDefault(d string) string {
 	for {
 		next := normalizeDefaultOnce(d)
@@ -346,7 +341,18 @@ func wrapped(s string) bool {
 	return true
 }
 
-// exprKey compares expressions: casts and layout are ignored, since PostgreSQL adds casts and reformats what it stores.
+var genCastRe = regexp.MustCompile(`::\s*[A-Za-z_][A-Za-z0-9_]*(\s+(precision|varying|with(out)? time zone))*(\([0-9, ]*\))?(\[\])*`)
+
+func genKey(s string) string {
+	s = genCastRe.ReplaceAllString(s, "")
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r == '(' || r == ')' {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 func exprKey(s string) string {
 	return strings.Join(strings.Fields(castRe.ReplaceAllString(ExprText(s), "")), " ")
 }

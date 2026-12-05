@@ -12,8 +12,6 @@ import (
 
 type Option func(*keyspace)
 
-// TTL sets a keyspace's expiry. Models use it on every Set and Insert; collections and counters refresh it after
-// every write, so a key expires ttl after it was last written.
 func TTL(d time.Duration) Option {
 	return func(k *keyspace) { k.ttl = d }
 }
@@ -62,7 +60,6 @@ func (k keyspace) touch(ctx context.Context, s Store, id string, err error) erro
 	return err
 }
 
-// strings and []byte are stored as they are, so they read well in redis-cli; everything else is JSON.
 func encode[V any](v V) ([]byte, error) {
 	switch x := any(v).(type) {
 	case string:
@@ -160,7 +157,6 @@ func (m Model[T]) All(ctx context.Context, s Store) (map[string]T, error) {
 	}
 	out := make(map[string]T, len(ids))
 	for i, b := range vals {
-		// nil: expired or deleted since Keys ran.
 		if b == nil {
 			continue
 		}
@@ -306,7 +302,6 @@ func scored[V any](ms []ZMember, err error) ([]Scored[V], error) {
 	return out, nil
 }
 
-// List pushes to the back with Push; Pop takes from the back (a stack) and PopFront from the front (a queue).
 type List[V any] struct{ keyspace }
 
 func NewList[V any](prefix string, opts ...Option) List[V] {

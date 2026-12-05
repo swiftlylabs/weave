@@ -18,16 +18,12 @@ type DB interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
 }
 
-// Lock is the advisory lock key every schema change takes, so replicas never apply one twice.
 const Lock = 0x77656176655f6d67
 
 const MigrationsTable = "weave_migrations"
 
 var ErrDataLoss = errors.New("weave: the schema change drops data")
 
-// Introspect reads tables, columns, keys, unique constraints, checks, indexes (including partial and expression
-// indexes) and enums. "" (the default) is the connection's current schema, and its tables come back with an empty
-// Schema. Views, triggers and policies are not read into the schema: they are listed in Unmanaged.
 func Introspect(ctx context.Context, db DB, schemas ...string) (Schema, error) {
 	s := Schema{Version: Version, Enums: []Enum{}, Tables: []Table{}}
 	var current string
@@ -52,7 +48,7 @@ func Introspect(ctx context.Context, db DB, schemas ...string) (Schema, error) {
 
 	rows, err := db.Query(ctx, `
 		SELECT n.nspname::text, c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull,
-			coalesce(pg_get_expr(d.adbin, d.adrelid), ''), a.attidentity <> ''
+			coalesce(pg_get_expr(d.adbin, d.adrelid), ''), a.attidentity <> '', a.attgenerated <> ''
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
@@ -66,14 +62,19 @@ func Introspect(ctx context.Context, db DB, schemas ...string) (Schema, error) {
 	for rows.Next() {
 		var nsp, name string
 		var c Column
-		if err := rows.Scan(&nsp, &name, &c.Name, &c.Type, &c.NotNull, &c.Default, &c.Identity); err != nil {
+		var generated bool
+		if err := rows.Scan(&nsp, &name, &c.Name, &c.Type, &c.NotNull, &c.Default, &c.Identity, &generated); err != nil {
 			rows.Close()
 			return s, err
 		}
 		if name == MigrationsTable {
 			continue
 		}
-		c.Default = NormalizeDefault(c.Default)
+		if generated {
+			c.Generated, c.Default = ExprText(c.Default), ""
+		} else {
+			c.Default = NormalizeDefault(c.Default)
+		}
 		k := Key(local(nsp), name)
 		if tables[k] == nil {
 			tables[k] = &Table{Schema: local(nsp), Name: name}
@@ -160,7 +161,6 @@ func Introspect(ctx context.Context, db DB, schemas ...string) (Schema, error) {
 		return s, err
 	}
 
-	// Each key column is read as PostgreSQL prints it: a column name, or an expression such as lower(email).
 	rows, err = db.Query(ctx, `
 		SELECT n.nspname::text, c.relname::text, ic.relname::text, i.indisunique,
 			ARRAY(SELECT pg_get_indexdef(i.indexrelid, k, true)
@@ -255,8 +255,6 @@ func Introspect(ctx context.Context, db DB, schemas ...string) (Schema, error) {
 
 var actions = map[string]string{"a": "", "r": "RESTRICT", "c": "CASCADE", "n": "SET NULL", "d": "SET DEFAULT"}
 
-// unquoteAll drops the quotes PostgreSQL puts around a column name that needs them, so the name matches the one
-// written in a Go tag.
 func unquoteAll(names []string) []string {
 	for i, n := range names {
 		if len(n) >= 2 && n[0] == '"' && n[len(n)-1] == '"' && !strings.Contains(n[1:len(n)-1], `"`) {
@@ -273,9 +271,6 @@ func cmpOr(a, b string) string {
 	return a
 }
 
-// Push makes the database match s: it reads the live schema, diffs and applies the change in one transaction under
-// the schema lock. It refuses a change that drops data (ErrDataLoss) unless allowDataLoss is set; renames are never
-// guessed, so a renamed column is a drop plus an add here. Use migrations for production databases.
 func Push(ctx context.Context, db DB, s Schema, allowDataLoss bool) (Plan, error) {
 	var plan Plan
 	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {

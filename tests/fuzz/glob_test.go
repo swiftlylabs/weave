@@ -7,8 +7,6 @@ import (
 	"github.com/swiftlylabs/weave/internal/emu"
 )
 
-// FuzzGlob matches arbitrary patterns and strings. Nothing may panic or run away; a pattern without special characters
-// matches exactly itself; "*" matches everything; and "*" + s + "*" matches any string that contains s.
 func FuzzGlob(f *testing.F) {
 	f.Add("news.*", "news.sports")
 	f.Add("user:[0-9]?", "user:7x")

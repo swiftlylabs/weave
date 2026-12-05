@@ -1,4 +1,3 @@
-// Package emu implements kv.Store with Redis semantics over a simple transactional backend, for the memory and bolt stores.
 package emu
 
 import (
@@ -61,7 +60,6 @@ func (v *Value) empty() bool {
 	return false
 }
 
-// Tx.Get returns nil for a missing key; expired values are filtered here, not by the backend.
 type Tx interface {
 	Get(key string) (*Value, error)
 	Put(key string, v *Value) error
@@ -113,7 +111,6 @@ func (e *Engine) read(key string, kind Kind, fn func(v *Value) error) error {
 	})
 }
 
-// write creates the value when missing and deletes it when an operation leaves a collection empty.
 func (e *Engine) write(key string, kind Kind, fn func(v *Value) error) error {
 	return e.b.Update(func(tx Tx) error {
 		v, err := typed(tx, key, kind)
@@ -189,6 +186,7 @@ func (e *Engine) Set(_ context.Context, key string, value []byte, ttl time.Durat
 func (e *Engine) SetNX(_ context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
 	set := false
 	err := e.b.Update(func(tx Tx) error {
+		set = false
 		if v, err := get(tx, key); err != nil || v != nil {
 			return err
 		}
@@ -227,6 +225,7 @@ func (e *Engine) Keys(_ context.Context, prefix string) ([]string, error) {
 func (e *Engine) Expire(_ context.Context, key string, ttl time.Duration) (bool, error) {
 	found := false
 	err := e.b.Update(func(tx Tx) error {
+		found = false
 		v, err := get(tx, key)
 		if err != nil || v == nil {
 			return err
@@ -260,14 +259,14 @@ func (e *Engine) TTL(_ context.Context, key string) (time.Duration, error) {
 func (e *Engine) Incr(_ context.Context, key string, by int64) (int64, error) {
 	var n int64
 	err := e.write(key, String, func(v *Value) error {
+		var cur int64
 		if len(v.Str) > 0 {
-			cur, err := strconv.ParseInt(string(v.Str), 10, 64)
-			if err != nil {
+			var err error
+			if cur, err = strconv.ParseInt(string(v.Str), 10, 64); err != nil {
 				return errors.New("weave: value is not an integer")
 			}
-			n = cur
 		}
-		n += by
+		n = cur + by
 		v.Str = strconv.AppendInt(nil, n, 10)
 		return nil
 	})

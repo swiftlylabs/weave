@@ -12,7 +12,6 @@ import (
 	"github.com/swiftlylabs/weave/pg/schema"
 )
 
-// PostgreSQL accepts at most 65535 parameters in one statement.
 const maxParams = 65535
 
 type InsertQuery[R any] struct {
@@ -26,8 +25,6 @@ func Insert[R any](db DB, t TableOf[R]) *InsertQuery[R] {
 	return &InsertQuery[R]{db: db, t: t.table()}
 }
 
-// Values adds rows. A zero field marked identity or with a default tag is written as DEFAULT for that row, so
-// the database fills it in and Returning reads it back.
 func (q *InsertQuery[R]) Values(rows ...R) *InsertQuery[R] {
 	q.rows = append(q.rows, rows...)
 	return q
@@ -49,10 +46,18 @@ func (c *Conflict[R]) DoNothing() *InsertQuery[R] {
 }
 
 func (c *Conflict[R]) DoUpdate(sets ...Assignment) *InsertQuery[R] {
+	return c.DoUpdateWhere(nil, sets...)
+}
+
+func (c *Conflict[R]) DoUpdateWhere(where Cond, sets ...Assignment) *InsertQuery[R] {
 	c.q.conflict = func(b *builder) {
 		c.targetSQL(b)
 		b.sql(" DO UPDATE SET ")
 		buildSets(b, sets)
+		if where != nil {
+			b.sql(" WHERE ")
+			where.build(b)
+		}
 	}
 	return c.q
 }
@@ -71,8 +76,8 @@ func (c *Conflict[R]) targetSQL(b *builder) {
 
 func (q *InsertQuery[R]) build(b *builder, rows []R, returning bool) {
 	m := q.t.model
-	names := make([]string, len(m.fields))
-	for i, f := range m.fields {
+	names := make([]string, len(m.written))
+	for i, f := range m.written {
 		names[i] = schema.Quote(f.name)
 	}
 	b.sql("INSERT INTO ", q.t.ref, " (", strings.Join(names, ", "), ") VALUES ")
@@ -82,7 +87,7 @@ func (q *InsertQuery[R]) build(b *builder, rows []R, returning bool) {
 			b.sql(", ")
 		}
 		b.sql("(")
-		for i, f := range m.fields {
+		for i, f := range m.written {
 			if i > 0 {
 				b.sql(", ")
 			}
@@ -120,7 +125,6 @@ func (q *InsertQuery[R]) Exec(ctx context.Context) (int64, error) {
 	return n, err
 }
 
-// Rows skipped by DoNothing are left out.
 func (q *InsertQuery[R]) Returning(ctx context.Context) ([]R, error) {
 	out := []R{}
 	err := q.chunks(ctx, func(db DB, rows []R) error {
@@ -139,7 +143,6 @@ func (q *InsertQuery[R]) ReturningOne(ctx context.Context) (R, error) {
 	return first(q.Returning(ctx))
 }
 
-// chunks splits the rows under the parameter limit; when that takes several statements they share one transaction.
 func (q *InsertQuery[R]) chunks(ctx context.Context, run func(DB, []R) error) error {
 	if len(q.rows) == 0 {
 		return errors.New("weave: Insert without Values")
@@ -148,7 +151,7 @@ func (q *InsertQuery[R]) chunks(ctx context.Context, run func(DB, []R) error) er
 	if q.conflict != nil {
 		q.conflict(&probe)
 	}
-	size := max(1, (maxParams-len(probe.args))/len(q.t.model.fields))
+	size := max(1, (maxParams-len(probe.args))/len(q.t.model.written))
 	if len(q.rows) <= size {
 		return run(q.db, q.rows)
 	}
@@ -212,6 +215,10 @@ func (q *UpdateQuery[R]) Returning(ctx context.Context) ([]R, error) {
 	return returnWrite[R](ctx, q.db, q.t.model, q.build)
 }
 
+func (q *UpdateQuery[R]) ReturningOne(ctx context.Context) (R, error) {
+	return first(q.Returning(ctx))
+}
+
 type DeleteQuery[R any] struct {
 	db    DB
 	t     *Table[R]
@@ -250,6 +257,10 @@ func (q *DeleteQuery[R]) Exec(ctx context.Context) (int64, error) {
 
 func (q *DeleteQuery[R]) Returning(ctx context.Context) ([]R, error) {
 	return returnWrite[R](ctx, q.db, q.t.model, q.build)
+}
+
+func (q *DeleteQuery[R]) ReturningOne(ctx context.Context) (R, error) {
+	return first(q.Returning(ctx))
 }
 
 func execWrite(ctx context.Context, db DB, build func(*builder, bool) error) (int64, error) {

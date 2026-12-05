@@ -12,7 +12,6 @@ import (
 	"github.com/swiftlylabs/weave/tests/pg/testdb"
 )
 
-// writePkg writes a one-package module, so codegen can load it without touching this repository.
 func writePkg(t *testing.T, files map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -81,6 +80,7 @@ func TestPullRoundTrip(t *testing.T) {
 			{Name: "mood", Type: "mood", NotNull: true, Default: "'ok'"},
 			{Name: "addr", Type: "inet"},
 			{Name: "user_id", Type: "bigint"},
+			{Name: "doubled", Type: "bigint", NotNull: true, Generated: "id * 2"},
 		},
 		PrimaryKey:  []string{"id"},
 		Uniques:     []schema.Constraint{{Name: "events_code_day_key", Columns: []string{"code", "day"}}},
@@ -131,6 +131,7 @@ func TestLoadErrors(t *testing.T) {
 		"unknown option":                      "//weave:table things\n//weave:fk f a b(c) nope=1\ntype Thing struct{ ID int }",
 		"needs a name and columns":            "//weave:table things\n//weave:index\ntype Thing struct{ ID int }",
 		"A already exists in package s":       "//weave:table a\ntype A struct{ ID int }",
+		"a generated column cannot have":      "//weave:table things\ntype Thing struct{ ID int; N int `generated:\"id\" default:\"1\"` }",
 	} {
 		_, err := codegen.Load(writePkg(t, map[string]string{"s.go": "package s\n\n" + src + "\n"}))
 		if err == nil || !strings.Contains(err.Error(), want) {

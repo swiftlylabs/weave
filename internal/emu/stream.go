@@ -114,6 +114,7 @@ func (e *Engine) Trim(_ context.Context, key string, maxLen int64) (int64, error
 	}
 	var removed int64
 	err := e.write(key, Stream, func(v *Value) error {
+		removed = 0
 		if n := int64(len(v.Stream)) - maxLen; n > 0 {
 			removed = n
 			v.Stream = slices.Clone(v.Stream[n:])

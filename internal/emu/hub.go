@@ -12,7 +12,6 @@ import (
 
 const hubBuffer = 256
 
-// Hub is the pub/sub of one in-process store: it reaches only subscribers of that store object.
 type Hub struct {
 	mu   sync.Mutex
 	subs map[*sub]bool
@@ -32,8 +31,6 @@ func NewHub() *Hub {
 	return &Hub{subs: map[*sub]bool{}}
 }
 
-// Publish never blocks: a subscriber whose buffer is full drops the newest message, and the count only includes
-// subscribers that received it.
 func (h *Hub) Publish(_ context.Context, channel string, msg []byte) (int64, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

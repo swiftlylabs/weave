@@ -28,7 +28,6 @@ type op struct {
 	start, end int64
 }
 
-// decodeOps reads four bytes per operation: the operation, a key, two values and a range.
 func decodeOps(data []byte) []op {
 	var ops []op
 	for i := 0; i+4 <= len(data) && len(ops) < 150; i += 4 {
@@ -44,7 +43,6 @@ func decodeOps(data []byte) []op {
 	return ops
 }
 
-// outcome is an operation's result reduced to something comparable: the error class and the rendered value.
 type outcome struct{ class, out string }
 
 func classify(err error) string {
@@ -67,8 +65,6 @@ type mval struct {
 	list [][]byte
 }
 
-// model is Redis's behaviour for the operations decodeOps produces: a key holds one type, an empty collection
-// disappears, and ranges follow LRANGE's rules.
 type model map[string]*mval
 
 func (m model) ensure(key, kind string) (*mval, string) {
@@ -329,8 +325,6 @@ func storeOp(ctx context.Context, s kv.Store, o op) (string, error) {
 	panic("unknown op")
 }
 
-// FuzzKVDifferential runs random operation sequences on the memory or bbolt store and on a model of Redis
-// semantics, and fails on the first operation whose error class, result or live key set differs.
 func FuzzKVDifferential(f *testing.F) {
 	f.Add([]byte{0, 0, 1, 2, 1, 0, 1, 2, 3, 1, 0, 1, 2, 4, 0, 0, 0, 0})
 	f.Add([]byte{0, 3, 1, 2, 3, 0, 1, 2, 9, 0, 1, 2, 13, 0, 1, 5, 14, 0, 1, 2, 11, 0, 1, 2, 15, 0, 1, 2})
@@ -368,8 +362,6 @@ func FuzzKVDifferential(f *testing.F) {
 	})
 }
 
-// FuzzKVCodec stores arbitrary bytes as keys, values and hash fields, and reads them back through the store,
-// typed keyspaces and prefix scans.
 func FuzzKVCodec(f *testing.F) {
 	f.Add([]byte("key\x00value\x00field"))
 	f.Add([]byte("\x00\x00\x00"))

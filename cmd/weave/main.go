@@ -83,7 +83,7 @@ func run(ctx context.Context, cmd string, args []string, stdin io.Reader, stdout
 	switch cmd {
 	case "codegen":
 		dir := cfg.Schema
-		if os.Getenv("GOPACKAGE") != "" { // run by go generate, from inside the schema package
+		if os.Getenv("GOPACKAGE") != "" {
 			dir = "."
 		}
 		if fs.NArg() > 0 {

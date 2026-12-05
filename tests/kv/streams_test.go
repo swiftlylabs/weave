@@ -79,7 +79,6 @@ func TestStreamAppendRange(t *testing.T) {
 		if empty, err := s.Range(ctx, "missing", "-", "+", 0); err != nil || empty == nil || len(empty) != 0 {
 			t.Fatalf("Range of a missing key is an empty slice: %#v %v", empty, err)
 		}
-		// returned fields are copies, as for every other value
 		all[0].Fields["n"][0] = 'x'
 		again, _ := s.Range(ctx, "log", "-", "+", 1)
 		if string(again[0].Fields["n"]) != "0" {
@@ -228,7 +227,6 @@ func TestPubSub(t *testing.T) {
 	stores(t, func(t *testing.T, s kv.Store) {
 		ctx := context.Background()
 		bus := s.(kv.Bus)
-		// a cluster node counts only its own subscribers, so counts are checked on single servers only
 		exact := !strings.HasSuffix(t.Name(), "redis-cluster")
 		a := subscribe(t, s, "news", "alerts")
 		n, err := bus.Publish(ctx, "news", []byte("hello"))
@@ -255,7 +253,6 @@ func TestPubSub(t *testing.T) {
 		if _, open := <-b.Messages(); open {
 			t.Fatal("Close closes the messages channel")
 		}
-		// Redis drops a closed connection from its count once the server has read the disconnect, a moment after Close returns.
 		deadline := time.Now().Add(2 * time.Second)
 		for {
 			n, _ := bus.Publish(ctx, "news", []byte("third"))
@@ -296,7 +293,6 @@ func TestBoltFormat(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			// 8-byte expiry then the raw value, with no layout stamp
 			return b.Put([]byte("k"), append(make([]byte, 8), []byte("v")...))
 		}))
 		ok(t, db.Close())

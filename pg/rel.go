@@ -40,14 +40,11 @@ func (r Relation[P, C]) OrderBy(es ...Expr) Relation[P, C] {
 	return r
 }
 
-// Limit caps the related rows per parent row, not in total.
 func (r Relation[P, C]) Limit(n int) Relation[P, C] {
 	r.limit = n
 	return r
 }
 
-// Columns reads only these columns of the related rows. The primary key and the keys that relations of C need are
-// read too, whatever is named here.
 func (r Relation[P, C]) Columns(cols ...ColumnRef) Relation[P, C] {
 	names := make([]string, len(cols))
 	for i, c := range cols {
@@ -99,8 +96,6 @@ func (r Relation[P, C]) load(ctx context.Context, db DB, parents reflect.Value) 
 	return nil
 }
 
-// loadRel reads every related row for all parents in one query. The query returns the key that matches each row to
-// its parent as its first column.
 func (r Relation[P, C]) loadRel(ctx context.Context, db DB, parents reflect.Value, pm, cm *model, rel relation) error {
 	var keyCol, from string
 	var parentKey field
@@ -356,8 +351,6 @@ func assign(parents reflect.Value, rel relation, positions []string, children re
 	return nil
 }
 
-// key makes values comparable across int sizes, named types and NULL wrappers: an int32 foreign key matches an
-// int64 primary key, a pgtype.Int8 matches an int64, and a uuid.UUID matches the [16]byte pgx returns.
 func key(v reflect.Value) string {
 	v, ok := valueOf(v)
 	if !ok {

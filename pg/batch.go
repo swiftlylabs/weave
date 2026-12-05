@@ -15,8 +15,6 @@ type BatchQuery struct {
 	stmts []Statement
 }
 
-// Batch collects statements to send together. The statements are sent as written: an insert with more rows than
-// PostgreSQL's parameter limit is not split, so use Insert.Values with Exec for those.
 func Batch(stmts ...Statement) *BatchQuery {
 	return &BatchQuery{stmts: stmts}
 }

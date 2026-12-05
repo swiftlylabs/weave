@@ -3,6 +3,7 @@ package pg
 import (
 	"context"
 	"fmt"
+	"iter"
 	"reflect"
 	"slices"
 	"strings"
@@ -20,7 +21,8 @@ type field struct {
 	index []int
 	typ   reflect.Type
 	pk    bool
-	auto  bool // identity or default: a zero value lets the database fill it in
+	auto  bool
+	gen   bool
 }
 
 type relation struct {
@@ -34,11 +36,12 @@ type relation struct {
 
 type model struct {
 	typ     reflect.Type
-	table   string // quoted and schema-qualified; empty for structs that only receive Raw rows
+	table   string
 	fields  []field
+	written []field
 	byName  map[string]int
 	rels    map[string]relation
-	columns string // every column, qualified by the table
+	columns string
 }
 
 var models sync.Map
@@ -69,6 +72,9 @@ func newModel(t reflect.Type, table string) (*model, error) {
 	cols := make([]string, len(m.fields))
 	for i, f := range m.fields {
 		cols[i] = m.col(f.name)
+		if !f.gen {
+			m.written = append(m.written, f)
+		}
 	}
 	m.columns = strings.Join(cols, ", ")
 	return m, nil
@@ -114,7 +120,7 @@ func (m *model) collect(t reflect.Type, index []int) error {
 			return fmt.Errorf("weave: column %q appears twice in %s", tag.Column, m.typ)
 		}
 		m.byName[tag.Column] = len(m.fields)
-		m.fields = append(m.fields, field{name: tag.Column, index: idx, typ: sf.Type, pk: tag.PK, auto: tag.Identity || tag.Default != ""})
+		m.fields = append(m.fields, field{name: tag.Column, index: idx, typ: sf.Type, pk: tag.PK, auto: tag.Identity || tag.Default != "", gen: tag.Generated != ""})
 	}
 	return nil
 }
@@ -171,12 +177,47 @@ func scanInto(rows pgx.Rows, idx [][]int, rv reflect.Value, extra ...any) error 
 	return rows.Scan(ptrs...)
 }
 
-func query(ctx context.Context, db DB, m *model, sql string, args ...any) (reflect.Value, error) {
+func enumArgs(args []any) {
 	for i := range args {
 		if x, ok := enumParam(args[i]); ok {
 			args[i] = x
 		}
 	}
+}
+
+func each[R any](ctx context.Context, db DB, m *model, sql string, args []any) iter.Seq2[R, error] {
+	return func(yield func(R, error) bool) {
+		var zero R
+		enumArgs(args)
+		rows, err := db.Query(ctx, sql, args...)
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		defer rows.Close()
+		idx, err := m.targets(rows.FieldDescriptions())
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		for rows.Next() {
+			var r R
+			if err := scanInto(rows, idx, reflect.ValueOf(&r).Elem()); err != nil {
+				yield(zero, err)
+				return
+			}
+			if !yield(r, nil) {
+				return
+			}
+		}
+		if err := rows.Err(); err != nil {
+			yield(zero, err)
+		}
+	}
+}
+
+func query(ctx context.Context, db DB, m *model, sql string, args ...any) (reflect.Value, error) {
+	enumArgs(args)
 	out := reflect.MakeSlice(reflect.SliceOf(m.typ), 0, 0)
 	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {

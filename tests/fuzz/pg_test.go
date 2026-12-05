@@ -13,8 +13,6 @@ import (
 	"github.com/swiftlylabs/weave/tests/pg/testdb"
 )
 
-// FuzzSqlPlaceholders builds raw SQL conditions from arbitrary text. Only the documented placeholder panic may
-// occur, and when no panic happens every argument must reach the statement as a parameter.
 func FuzzSqlPlaceholders(f *testing.F) {
 	f.Add("name = ?", uint8(1))
 	f.Add("a = ? AND b = ?", uint8(2))
@@ -47,7 +45,6 @@ func FuzzSqlPlaceholders(f *testing.F) {
 	})
 }
 
-// FuzzParseField reads arbitrary struct tags. A field that is not skipped always has a column name.
 func FuzzParseField(f *testing.F) {
 	f.Add("Email", `db:"email,unique,index=users_lookup"`)
 	f.Add("TeamID", `db:",pk" references:"teams.id" onDelete:"set null"`)
@@ -70,8 +67,6 @@ func FuzzParseField(f *testing.F) {
 	})
 }
 
-// FuzzNormalizeType checks that normalising a column type is idempotent, so a type from a tag and the same type read
-// back from the database compare equal however often they are normalised.
 func FuzzNormalizeType(f *testing.F) {
 	f.Add("timestamptz")
 	f.Add("timestamp(3) with time zone")
@@ -86,7 +81,6 @@ func FuzzNormalizeType(f *testing.F) {
 	})
 }
 
-// FuzzNormalizeDefault checks that normalising a default expression is idempotent.
 func FuzzNormalizeDefault(f *testing.F) {
 	f.Add("'white'::text")
 	f.Add("(now())")
@@ -101,7 +95,6 @@ func FuzzNormalizeDefault(f *testing.F) {
 	})
 }
 
-// FuzzSchemaJSON reads arbitrary bytes as a schema snapshot. Anything accepted must survive a write and a read.
 func FuzzSchemaJSON(f *testing.F) {
 	f.Add(testdb.Schema.JSON())
 	f.Add([]byte(`{"version":1,"enums":[],"tables":[]}`))

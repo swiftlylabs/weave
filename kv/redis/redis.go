@@ -16,8 +16,6 @@ import (
 	"github.com/swiftlylabs/weave/kv"
 )
 
-// Store works with Redis and Valkey, which speak the same protocol, on a single node, sentinel or cluster.
-// A *goredis.Ring is not supported: Keys would only see one shard.
 type Store struct {
 	c goredis.UniversalClient
 }
@@ -61,7 +59,6 @@ func (s *Store) Get(ctx context.Context, key string) ([]byte, error) {
 	return v, wrap(err)
 }
 
-// GetMany pipelines one GET per key, so keys in different cluster slots work.
 func (s *Store) GetMany(ctx context.Context, keys ...string) ([][]byte, error) {
 	cmds := make([]*goredis.StringCmd, len(keys))
 	s.c.Pipelined(ctx, func(p goredis.Pipeliner) error {
@@ -89,7 +86,6 @@ func (s *Store) SetNX(ctx context.Context, key string, value []byte, ttl time.Du
 	return s.c.SetNX(ctx, key, value, max(ttl, 0)).Result()
 }
 
-// Delete sends one DEL per key in a pipeline, so keys in different cluster slots work.
 func (s *Store) Delete(ctx context.Context, keys ...string) error {
 	if len(keys) == 0 {
 		return nil
@@ -133,7 +129,6 @@ func (s *Store) Expire(ctx context.Context, key string, ttl time.Duration) (bool
 	if ttl > 0 {
 		return s.c.PExpire(ctx, key, ttl).Result()
 	}
-	// PERSIST answers false for a key without expiry too, so ask whether the key exists.
 	n, err := s.c.Exists(ctx, key).Result()
 	if err != nil || n == 0 {
 		return false, err
@@ -360,7 +355,6 @@ func (s *Store) GroupCreate(ctx context.Context, key, group, startID string) err
 	return wrap(s.c.XGroupCreateMkStream(ctx, key, group, startID).Err())
 }
 
-// GroupRead never blocks: Block -1 leaves BLOCK out, and an empty answer is redis.Nil.
 func (s *Store) GroupRead(ctx context.Context, key, group, consumer string, count int64) ([]kv.Entry, error) {
 	res, err := s.c.XReadGroup(ctx, &goredis.XReadGroupArgs{Group: group, Consumer: consumer, Streams: []string{key, ">"}, Count: count, Block: -1}).Result()
 	if errors.Is(err, goredis.Nil) {
@@ -394,7 +388,6 @@ func (s *Store) StreamLen(ctx context.Context, key string) (int64, error) {
 	return n, wrap(err)
 }
 
-// trimScript trims and deletes an empty stream without groups in one step, so an entry appended in between is never lost.
 var trimScript = goredis.NewScript(`
 local n = redis.call('XTRIM', KEYS[1], 'MAXLEN', ARGV[1])
 if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('XLEN', KEYS[1]) == 0 and #redis.call('XINFO', 'GROUPS', KEYS[1]) == 0 then redis.call('DEL', KEYS[1]) end
@@ -416,13 +409,11 @@ func (s *Store) Type(ctx context.Context, key string) (string, error) {
 	return t, wrap(err)
 }
 
-// Publish returns the number of clients that received the message; on a cluster, the count is the node's view.
 func (s *Store) Publish(ctx context.Context, channel string, msg []byte) (int64, error) {
 	n, err := s.c.Publish(ctx, channel, msg).Result()
 	return n, wrap(err)
 }
 
-// Subscribe returns once the server has confirmed every channel, so a Publish after it is delivered.
 func (s *Store) Subscribe(ctx context.Context, channels ...string) (kv.Subscription, error) {
 	if len(channels) == 0 {
 		return nil, errors.New("weave: subscribe needs at least one channel")
@@ -430,7 +421,6 @@ func (s *Store) Subscribe(ctx context.Context, channels ...string) (kv.Subscript
 	return open(ctx, s.c.Subscribe(ctx, channels...), len(channels))
 }
 
-// PSubscribe takes glob patterns; Message.Channel is the channel the message was published to.
 func (s *Store) PSubscribe(ctx context.Context, patterns ...string) (kv.Subscription, error) {
 	if len(patterns) == 0 {
 		return nil, errors.New("weave: psubscribe needs at least one pattern")

@@ -3,7 +3,7 @@
 [![Build Status](https://img.shields.io/github/actions/workflow/status/swiftlylabs/weave/build.yml?branch=main)](https://github.com/swiftlylabs/weave/actions)
 [![Release](https://img.shields.io/github/v/release/swiftlylabs/weave?include_prereleases)](https://github.com/swiftlylabs/weave/releases)
 
-Database layer for Go in the spirit of [Drizzle](https://orm.drizzle.team). For PostgreSQL: the schema is Go structs, queries are typed and read like SQL, relations load in one query each, and the `weave` CLI generates migrations, pushes, pulls and browses the database. For key-value data: keyspaces and Redis data types (hashes, sets, sorted sets, lists, counters) declared once and typed, over Redis, Valkey, bbolt and an in-memory store.
+Database layer for Go in the spirit of [Drizzle](https://orm.drizzle.team). For PostgreSQL: the schema is Go structs, queries are typed and read like SQL, relations load in one query each, and the `weave` CLI generates migrations, pushes, pulls and browses the database. For key-value data: keyspaces and Redis data types (hashes, sets, sorted sets, lists, counters) declared once and typed, over Redis, Valkey, etcd, bbolt and an in-memory store.
 
 Built on [pgx](https://github.com/jackc/pgx), [go-redis](https://github.com/redis/go-redis) and [bbolt](https://github.com/etcd-io/bbolt).
 
@@ -11,7 +11,7 @@ Built on [pgx](https://github.com/jackc/pgx), [go-redis](https://github.com/redi
 
 ```bash
 go get github.com/swiftlylabs/weave/pg              # PostgreSQL
-go get github.com/swiftlylabs/weave/kv              # key-value, plus a store: kv/memory, kv/bolt, kv/redis
+go get github.com/swiftlylabs/weave/kv              # key-value, plus a store: kv/memory, kv/bolt, kv/redis, kv/etcd
 go install github.com/swiftlylabs/weave/cmd/weave@latest   # the CLI (or download it from the releases)
 ```
 
@@ -24,7 +24,7 @@ go install github.com/swiftlylabs/weave/cmd/weave@latest   # the CLI (or downloa
 | `pg/codegen`       | Reads `//weave:table` structs and writes the typed tables; turns a database back into structs. |
 | `cmd/weave`        | The CLI: `codegen`, `generate`, `migrate`, `push`, `pull`, `check`, `up`.           |
 | `kv`               | The `Store` interface, typed keyspaces (`Model`, `Hash`, `Set`, `SortedSet`, `List`, `Counter`) and migrations. |
-| `kv/memory`, `kv/bolt`, `kv/redis` | The stores. `kv/redis` serves Redis and Valkey: single node, sentinel or cluster. |
+| `kv/memory`, `kv/bolt`, `kv/redis`, `kv/etcd` | The stores. `kv/redis` serves Redis and Valkey: single node, sentinel or cluster. `kv/etcd` serves etcd v3. |
 | `tests`            | External tests, mirroring the package layout.                                                 |
 | `skills/weave`     | A skill that teaches coding agents to use weave.                                              |
 | `example/postgres` | A schema package, generated migrations, inserts, upserts, filters, relations and aggregates.  |
@@ -94,6 +94,7 @@ A table is a struct with a `//weave:table <name>` comment (`<schema>.<name>` for
 | `db:",index"`, `db:",index=name"`      | An index; fields with the same name share one, in field order.               |
 | `db:",uindex"`, `db:",uindex=name"`    | A unique index (not a constraint).                                           |
 | `default:"now()"`                      | The column default, as SQL. A zero value on insert writes `DEFAULT`.         |
+| `generated:"qty * price"`              | A stored generated column (`GENERATED ALWAYS AS (...) STORED`). See below.   |
 | `dbtype:"varchar(64)"`                 | The column type, instead of the one the Go type gives.                       |
 | `references:"users.id"`                | A foreign key (`schema.table.column` for another schema), with `onDelete:"cascade"` and `onUpdate:"..."`: `cascade`, `restrict`, `set null`, `set default`. |
 | `rel:"author_id"`                      | A relation, not a column. See [Relations](#relations).                       |
@@ -129,6 +130,8 @@ const (
 A slice of an enum type (`[]Role`) is a `role[]` column. Its values travel as PostgreSQL's array text, so no pgx codec has to be registered.
 
 Columns are `NOT NULL` except for pointers and `{Value, Valid}` structs (`sql.NullString`, `sql.Null[T]`, `pgtype.Int8`, ...). A type that is not in the table above needs a `dbtype` tag.
+
+A `generated` column is computed by PostgreSQL (12 or later), so weave never writes it: `Insert` and `Copy` leave it out, and `Returning` and `Select` read it back. It cannot also have `default` or `identity`. `push` compares the expression ignoring parentheses, casts and spaces, because PostgreSQL prints it back with extra ones; a change that only regroups parentheses is not seen. Changing an expression runs `SET EXPRESSION`, which needs PostgreSQL 17. Turning a plain column into a generated one drops and re-adds it, so it needs `allowDataLoss` and takes the column's indexes with it.
 
 ### Checks, partial and expression indexes, composite keys
 
@@ -185,6 +188,38 @@ sql, args := q.SQL()       // for logging or EXPLAIN
 
 `InnerJoin(t, on)` and `LeftJoin(t, on)` filter by another table; `Distinct()`, `ForUpdate()` and `ForShare()` do what they say.
 
+`DistinctOn(cols...)` is `DISTINCT ON`: one row per value, the first in `OrderBy`, which must start with the same columns. Here the best post of each author (`Count` counts those rows):
+
+```go
+best, err := pg.Select(pool, p).DistinctOn(p.AuthorID).OrderBy(p.AuthorID, pg.Desc(p.Score)).All(ctx)
+```
+
+`SkipLocked()` and `NoWait()` follow `ForUpdate()` or `ForShare()` (a panic otherwise). `SKIP LOCKED` is how several workers share a job table:
+
+```go
+err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	job, err := pg.Select(tx, j).Where(pg.Eq(j.State, "queued")).OrderBy(j.ID).ForUpdate().SkipLocked().First(ctx) // pgx.ErrNoRows when all are taken
+	if err != nil {
+		return err
+	}
+	_, err = pg.Update(tx, j).Set(pg.Set(j.State, "running")).Where(pg.Eq(j.ID, job.ID)).Exec(ctx)
+	return err
+})
+```
+
+`All` reads every row into memory. `Each` hands them over one at a time (an `iter.Seq2[R, error]`), for exports and other big reads:
+
+```go
+for user, err := range pg.Select(pool, u).OrderBy(u.ID).Each(ctx) {
+	if err != nil {
+		return err
+	}
+	write(user)
+}
+```
+
+The connection is held until the loop ends, so do not run other queries on a `pgx.Tx` or `*pgx.Conn` inside it. `Each` does not load relations (`With` makes it fail); use `All` for those.
+
 ### Filters
 
 | Function                                                   | SQL                                   |
@@ -200,6 +235,7 @@ sql, args := q.SQL()       // for logging or EXPLAIN
 | `And(conds...)`, `Or(conds...)`, `Not(cond)`               | `nil` conditions are skipped, so filters can be built conditionally |
 | `Asc(e)`, `Desc(e)`                                        | order                                 |
 | `Count()`, `CountOf(e)`, `CountDistinct(e)`, `Sum`, `Avg`, `Min`, `Max` | aggregates; `Sum`, `Avg`, `Min` and `Max` return pointers, nil for no rows |
+| `Coalesce(e, fallback)`                                    | `coalesce`: turns the pointer of `Sum`, `Avg`, `Min`, `Max` into a plain value, e.g. `Coalesce(Sum(p.Score), 0.0)` |
 | `Sql[T]("lower(?) = ?", u.Email, "ada@x.com")`             | raw SQL as a typed expression: an expression argument is written in place, anything else is a parameter |
 
 In `Sql`, a `?` inside quotes is left alone and `??` writes a literal `?` (for the jsonb operator).
@@ -247,6 +283,14 @@ pg.Insert(pool, u).Values(row).OnConflict(u.Email).DoUpdate(pg.SetExpr(u.Name, p
 pg.Insert(pool, u).Values(row).OnConflict().DoNothing() // ReturningOne gives pgx.ErrNoRows when skipped
 ```
 
+`DoUpdateWhere(cond, sets...)` updates only when `cond` holds, for "only if newer" writes. Name the existing row by the table's columns and the new one with `pg.Excluded`:
+
+```go
+pg.Insert(pool, d).Values(doc).OnConflict(d.Slug).DoUpdateWhere(
+	pg.GtCol(pg.Excluded(d.Version), d.Version),
+	pg.SetExpr(d.Body, pg.Excluded(d.Body)), pg.SetExpr(d.Version, pg.Excluded(d.Version)))
+```
+
 A zero field marked `identity` or with a `default` tag is written as `DEFAULT` for that row. Large inserts are split under PostgreSQL's 65535-parameter limit; when that takes several statements they run in one transaction, so a failure writes nothing.
 
 `Returning` gives the rows in the order they were given. PostgreSQL does not formally promise that order for a multi-row `VALUES`, so if strict order matters, insert one row per statement.
@@ -260,6 +304,34 @@ rows, err = pg.Delete(pool, u).Where(pg.Eq(u.ID, 1)).Returning(ctx)
 ```
 
 Both refuse to run without `Where`; write `Where(pg.Sql[bool]("true"))` to touch every row.
+
+`ReturningOne` gives the first affected row, or `pgx.ErrNoRows` when none matched (it still changes every matching row; it only returns the first):
+
+```go
+ada, err := pg.Update(pool, u).Set(pg.Set(u.Name, "Ada L.")).Where(pg.Eq(u.ID, 1)).ReturningOne(ctx)
+gone, err := pg.Delete(pool, u).Where(pg.Eq(u.ID, 1)).ReturningOne(ctx)
+```
+
+### Bulk load with COPY
+
+`pg.Copy` writes rows with PostgreSQL's `COPY`, several times faster than `Insert` for imports. It takes a `*pgxpool.Pool`, `*pgx.Conn` or `pgx.Tx`, and returns the number of rows written:
+
+```go
+n, err := pg.Copy(ctx, pool, db.Users, rows)
+```
+
+Identity and `default` columns that are zero in every row are left to the database; if some rows set one and others do not, `Copy` refuses, because `COPY` cannot write `DEFAULT` per row. It has no `OnConflict` or `Returning`, a duplicate key fails the whole call, and an enum array column (`[]Role`) is refused: use `Insert` for those.
+
+### Constraint errors
+
+`pg.IsUniqueViolation(err)` and `pg.IsForeignKeyViolation(err)` say whether an error is that violation and give the constraint's name. They see through wrapping, so they work on errors from every query here, `Copy` and `Batch` included:
+
+```go
+_, err := pg.Insert(pool, u).Values(user).Exec(ctx)
+if name, ok := pg.IsUniqueViolation(err); ok && name == "users_email_key" {
+	return ErrEmailTaken
+}
+```
 
 ### Raw SQL
 
@@ -408,6 +480,7 @@ Introspection reads tables, columns, primary keys, unique constraints, checks, i
 s := memory.New()                                    // in process
 s, err := bolt.Open("data/app.db")                   // one file, one process
 s, err := redis.Open("redis://:pass@host:6379/0")    // Redis or Valkey
+s, err := etcd.Open("etcd://host:2379/myapp")        // etcd, every key under myapp/; etcds:// is TLS
 s, err := redis.OpenCluster("redis://host1:7000?addr=host2:7000&addr=host3:7000")
 s := redis.New(goredisClient)                        // any go-redis UniversalClient except Ring
 defer s.Close()
@@ -448,13 +521,14 @@ All of them also have `Key(id)`, `Delete(ids...)`, `Expire(id, ttl)` and `IDs()`
 
 ### The Store interface
 
-Keyspaces sit on `kv.Store`, which every store implements and which can be used directly (streams and `Type` are covered below): `Get`, `Set` (with a ttl; 0 or less never expires), `SetNX`, `GetMany`, `Delete`, `Keys(prefix)`, `Expire`, `TTL`, `Incr`, `HSet`/`HGet`/`HGetAll`/`HDel`, `SAdd`/`SRem`/`SMembers`/`SIsMember`, `ZAdd`/`ZRem`/`ZRange`/`ZRangeByScore`/`ZScore`, `LPush`/`RPush`/`LPop`/`RPop`/`LRange`/`LLen`, `Close`. The memory and bbolt stores behave like Redis: a key holding another type gives `kv.ErrWrongType`, an empty collection disappears, writing to a collection keeps its expiry and `Set` clears it.
+Keyspaces sit on `kv.Store`, which every store implements and which can be used directly (streams and `Type` are covered below): `Get`, `Set` (with a ttl; 0 or less never expires), `SetNX`, `GetMany`, `Delete`, `Keys(prefix)`, `Expire`, `TTL`, `Incr`, `HSet`/`HGet`/`HGetAll`/`HDel`, `SAdd`/`SRem`/`SMembers`/`SIsMember`, `ZAdd`/`ZRem`/`ZRange`/`ZRangeByScore`/`ZScore`, `LPush`/`RPush`/`LPop`/`RPop`/`LRange`/`LLen`, `Close`. The memory, bbolt and etcd stores behave like Redis: a key holding another type gives `kv.ErrWrongType`, an empty collection disappears, writing to a collection keeps its expiry and `Set` clears it.
 
 Limits worth knowing:
 
 - `Keys`, `IDs` and `Model.All` load every matching key, and on Redis and Valkey walk the keyspace with `SCAN` (every master's, on a cluster). Use them for admin work and migrations, not per request.
-- bbolt and memory rewrite a whole collection on each write: fine for small ones, slow for a hash or list with millions of entries.
-- bbolt keeps expired keys on disk until they are overwritten or deleted; they are never returned.
+- bbolt, etcd and memory rewrite a whole collection on each write: fine for small ones, slow for a hash or list with millions of entries.
+- bbolt and etcd keep expired keys until they are overwritten or deleted; they are never returned.
+- etcd keeps each key's value whole in one etcd key, and etcd refuses a request over its limit (1.5 MiB by default), so a string or a collection has to fit. `Keys` reads every key under the prefix, so give the store a prefix of its own (`etcd://host/myapp`) on a cluster that other things use, and run etcd with auto-compaction, since every write keeps a revision. `Delete` takes at most 100 keys to a transaction. An update that races another writer on the same key is retried, so no update is lost.
 - A bbolt file written by an earlier weave is refused with an error, because the value layout changed. Export its keys and write them again.
 
 ### Streams
@@ -501,7 +575,7 @@ msg := <-sub.Messages()                                // kv.Message{Channel, Pa
 sub, err := bus.PSubscribe(ctx, "orders.*", "user:[0-9]?")
 ```
 
-Redis and Valkey deliver to any client. Memory and bbolt deliver only to subscribers of the same open store object. A subscriber whose buffer is full misses the newest message, so a slow reader cannot block `Publish`.
+Redis and Valkey deliver to any client. Memory, bbolt and etcd deliver only to subscribers of the same open store object (etcd has no publish and subscribe). A subscriber whose buffer is full misses the newest message, so a slow reader cannot block `Publish`.
 
 ### Key-value migrations
 
@@ -530,6 +604,7 @@ go run ../../cmd/weave generate -name next    # after changing db/schema.go (wea
 go run ./example/kv                                  # in-memory store
 STORE=bolt:app.db go run ./example/kv                # bbolt file
 STORE=redis://localhost:6379/0 go run ./example/kv   # Redis or Valkey
+STORE=etcd://localhost:2379/example go run ./example/kv   # etcd
 ```
 
 ## Development
@@ -540,16 +615,18 @@ go test ./...
 go generate ./...   # after changing tests/pg/testdb or example/postgres/db
 ```
 
-Without servers only the memory, bbolt, query-building, schema, codegen and CLI file tests run. To run everything, start the databases and point the tests at them. Each PostgreSQL test works in its own schema and drops it after. **Every key in the Redis, Valkey and cluster databases is deleted**, so use throwaway ones:
+Without servers only the memory, bbolt, query-building, schema, codegen and CLI file tests run. To run everything, start the databases and point the tests at them. Each PostgreSQL test works in its own schema and drops it after. **Every key in the Redis, Valkey and cluster databases, and under the prefix in etcd, is deleted**, so use throwaway ones:
 
 ```bash
 docker run -d --rm -p 5432:5432 -e POSTGRES_PASSWORD=weave postgres:17-alpine
 docker run -d --rm -p 6379:6379 redis:8-alpine
 docker run -d --rm -p 6380:6379 valkey/valkey:8-alpine
+docker run -d --rm -p 2379:2379 quay.io/coreos/etcd:v3.5.17 etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379
 docker run -d --rm --name redis-cluster -p 7000-7002:7000-7002 redis:8-alpine sh -c 'for p in 7000 7001 7002; do redis-server --port $p --protected-mode no --cluster-enabled yes --cluster-bus-port-protected-mode no --cluster-config-file /tmp/n$p.conf --save "" --daemonize yes; done; sleep 1; redis-cli --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 --cluster-yes; tail -f /dev/null'
 
 export WEAVE_POSTGRES_URL=postgres://postgres:weave@localhost:5432/postgres
 export WEAVE_REDIS_URL=redis://localhost:6379/0
+export WEAVE_ETCD_URL=etcd://localhost:2379/weave-test
 export WEAVE_VALKEY_URL=redis://localhost:6380/0
 export WEAVE_REDIS_CLUSTER_URL='redis://127.0.0.1:7000?addr=127.0.0.1:7001&addr=127.0.0.1:7002'
 go test ./...

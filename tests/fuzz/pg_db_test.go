@@ -22,7 +22,6 @@ type labelRow struct {
 	Labels []Label
 }
 
-// labelTable creates a fresh schema with a text[] column and returns the table handle plus the pool.
 func labelTable(t testing.TB) (*pgxpool.Pool, *pg.Table[labelRow]) {
 	t.Helper()
 	url := os.Getenv("WEAVE_POSTGRES_URL")
@@ -51,7 +50,6 @@ func randomBytes(t testing.TB) []byte {
 	return b
 }
 
-// TestEnumArrayRejectsInvalidUTF8 guards against the enum array encoder silently replacing invalid bytes.
 func TestEnumArrayRejectsInvalidUTF8(t *testing.T) {
 	pool, tbl := labelTable(t)
 	_, err := pg.Insert(pool, tbl).Values(labelRow{Labels: []Label{"ok", "\xff"}}).ReturningOne(context.Background())
@@ -60,7 +58,6 @@ func TestEnumArrayRejectsInvalidUTF8(t *testing.T) {
 	}
 }
 
-// FuzzEnumArrayRoundTrip writes arbitrary strings as a text[] column and reads them back, both by filter and by row.
 func FuzzEnumArrayRoundTrip(f *testing.F) {
 	pool, tbl := labelTable(f)
 	ctx := context.Background()

@@ -10,15 +10,26 @@ import (
 	"time"
 
 	"github.com/swiftlylabs/weave/kv"
+	"github.com/swiftlylabs/weave/internal/emu"
 	"github.com/swiftlylabs/weave/kv/bolt"
+	"github.com/swiftlylabs/weave/kv/etcd"
 	"github.com/swiftlylabs/weave/kv/memory"
 	"github.com/swiftlylabs/weave/kv/redis"
 )
 
-// stores runs fn against every store. WEAVE_REDIS_URL, WEAVE_VALKEY_URL and WEAVE_REDIS_CLUSTER_URL add those
-// servers; every key in them is deleted.
+func server[S kv.Store](open func(string) (S, error)) func(string) (kv.Store, error) {
+	return func(url string) (kv.Store, error) {
+		s, err := open(url)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+}
+
 func stores(t *testing.T, fn func(t *testing.T, s kv.Store)) {
 	t.Run("memory", func(t *testing.T) { fn(t, memory.New()) })
+	t.Run("replay", func(t *testing.T) { fn(t, replayStore{emu.New(newReplay()), emu.NewHub()}) })
 	t.Run("bolt", func(t *testing.T) {
 		s, err := bolt.Open(filepath.Join(t.TempDir(), "kv.db"))
 		if err != nil {
@@ -29,11 +40,12 @@ func stores(t *testing.T, fn func(t *testing.T, s kv.Store)) {
 	})
 	for _, srv := range []struct {
 		name, env string
-		open      func(string) (*redis.Store, error)
+		open      func(string) (kv.Store, error)
 	}{
-		{"redis", "WEAVE_REDIS_URL", redis.Open},
-		{"valkey", "WEAVE_VALKEY_URL", redis.Open},
-		{"redis-cluster", "WEAVE_REDIS_CLUSTER_URL", redis.OpenCluster},
+		{"redis", "WEAVE_REDIS_URL", server(redis.Open)},
+		{"valkey", "WEAVE_VALKEY_URL", server(redis.Open)},
+		{"redis-cluster", "WEAVE_REDIS_CLUSTER_URL", server(redis.OpenCluster)},
+		{"etcd", "WEAVE_ETCD_URL", server(etcd.Open)},
 	} {
 		t.Run(srv.name, func(t *testing.T) {
 			url := os.Getenv(srv.env)

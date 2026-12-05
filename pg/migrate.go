@@ -28,8 +28,6 @@ const migrationTable = `CREATE TABLE IF NOT EXISTS weave_migrations (
 	applied_at timestamptz NOT NULL DEFAULT now()
 )`
 
-// LoadMigrations reads <version>_<name>.up.sql and optional .down.sql files; other files and directories (such as
-// the meta directory of snapshots) are skipped.
 func LoadMigrations(fsys fs.FS) ([]Migration, error) {
 	entries, err := fs.ReadDir(fsys, ".")
 	if err != nil {
@@ -78,8 +76,6 @@ func LoadMigrations(fsys fs.FS) ([]Migration, error) {
 	return out, checkMigrations(out)
 }
 
-// Migrate applies every migration not yet in weave_migrations, in version order, each in its own transaction
-// under the schema advisory lock, so replicas starting together apply each one once.
 func Migrate(ctx context.Context, db DB, ms []Migration) error {
 	if err := checkMigrations(ms); err != nil {
 		return err

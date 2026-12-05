@@ -72,7 +72,6 @@ func LteCol[T any](a, c Typed[T]) Cond { return binop(a, "<=", c) }
 func In[T any](a Typed[T], vs ...T) Cond    { return in(a, "IN", "false", vs) }
 func NotIn[T any](a Typed[T], vs ...T) Cond { return in(a, "NOT IN", "true", vs) }
 
-// in lists one parameter per value instead of = ANY($1), so enum types pgx does not know still encode.
 func in[T any](a Expr, op, empty string, vs []T) Cond {
 	return expr[bool](func(b *builder) {
 		if len(vs) == 0 {
@@ -152,10 +151,8 @@ func ArrayContains[T any](a Typed[[]T], v []T) Cond  { return binop(a, "@>", par
 func ArrayContained[T any](a Typed[[]T], v []T) Cond { return binop(a, "<@", param(v)) }
 func ArrayOverlaps[T any](a Typed[[]T], v []T) Cond  { return binop(a, "&&", param(v)) }
 
-// And joins conditions, skipping nil ones so filters can be built conditionally; with none it is true.
 func And(cs ...Cond) Cond { return join(cs, " AND ", "true") }
 
-// Or joins conditions, skipping nil ones; with none it is false.
 func Or(cs ...Cond) Cond { return join(cs, " OR ", "false") }
 
 func join(cs []Cond, sep, empty string) Cond {
@@ -222,8 +219,10 @@ func Avg[T Number](e Typed[T]) Typed[*float64] { return call[*float64]("avg", e)
 func Min[T any](e Typed[T]) Typed[*T]          { return call[*T]("min", e) }
 func Max[T any](e Typed[T]) Typed[*T]          { return call[*T]("max", e) }
 
-// Sql is a raw SQL expression with ? placeholders. An Expr argument is written in place (a column, a subquery);
-// anything else is sent as a parameter. A ? inside quotes is left alone and ?? writes a literal ?.
+func Coalesce[T any](e Typed[*T], fallback T) Typed[T] {
+	return call[T]("coalesce", e, param(fallback))
+}
+
 func Sql[T any](sql string, args ...any) Typed[T] {
 	parts := splitPlaceholders(sql)
 	if len(parts)-1 != len(args) {

@@ -34,7 +34,6 @@ func TestCompositeForeignKey(t *testing.T) {
 	s := seed(t, db)
 	_, err := pg.Insert(db, testdb.Reviews).Values(testdb.Review{PostID: s.posts[0].ID, TagID: s.tags[0].ID, Stars: 5}).Exec(ctx)
 	must(t, err)
-	// post a3 has no tags, so no post_tags row matches the pair.
 	_, err = pg.Insert(db, testdb.Reviews).Values(testdb.Review{PostID: s.posts[2].ID, TagID: s.tags[0].ID, Stars: 1}).Exec(ctx)
 	if err == nil || !strings.Contains(err.Error(), "reviews_post_tag_fkey") {
 		t.Fatalf("the composite key must exist: %v", err)

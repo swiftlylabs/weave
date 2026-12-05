@@ -169,7 +169,7 @@ func migrationName(s string) string {
 
 func invert(r schema.Renames) schema.Renames {
 	out := schema.Renames{Tables: map[string]string{}, Columns: map[string]map[string]string{}}
-	newKey := map[string]string{} // new table key -> old table key
+	newKey := map[string]string{}
 	for old, nw := range r.Tables {
 		sch, name := splitKey(old)
 		out.Tables[schema.Key(sch, nw)] = name
@@ -194,7 +194,7 @@ func (k *kit) askRenames(from, to schema.Schema) schema.Renames {
 	dropped, added := schema.TableCandidates(from, to)
 	for _, a := range added {
 		sch, name := splitKey(a)
-		var options []string // a table can only be renamed within its schema
+		var options []string
 		for _, d := range dropped {
 			if ds, _ := splitKey(d); ds == sch {
 				options = append(options, d)
@@ -349,7 +349,6 @@ func (k *kit) pull(ctx context.Context, pkg string) error {
 	if err != nil || len(snaps) > 0 {
 		return err
 	}
-	// A baseline snapshot makes the next generate diff against what the database already has.
 	p, err := codegen.Load(k.cfg.Schema)
 	if err != nil {
 		return err

@@ -25,7 +25,6 @@ var (
 	_ pg.DB = pgx.Tx(nil)
 )
 
-// connect gives each test its own schema in the database at WEAVE_POSTGRES_URL, as its search_path.
 func connect(t *testing.T) *pgxpool.Pool {
 	url := os.Getenv("WEAVE_POSTGRES_URL")
 	if url == "" {
@@ -355,7 +354,6 @@ func TestSelectAs(t *testing.T) {
 func TestInsertChunks(t *testing.T) {
 	db := pushed(t)
 	ctx := context.Background()
-	// Two columns per tag fit 32767 rows in one statement, so this takes two.
 	tags := make([]testdb.Tag, 50000)
 	for i := range tags {
 		tags[i].Label = fmt.Sprint("t", i)

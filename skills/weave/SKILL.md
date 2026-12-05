@@ -5,13 +5,13 @@ description: Work with weave, a Drizzle-style Go database layer. PostgreSQL (pac
 
 # weave
 
-Go database layer modelled on Drizzle. `pg` is typed SQL for PostgreSQL on pgx: the schema is Go structs, `go generate` turns them into typed columns, and the `weave` CLI writes migrations from them. `kv` is one interface over memory, bbolt, Redis, Valkey and Redis Cluster, with typed keyspaces on top. No runtime reflection beyond struct tags; no code generation besides `weave_gen.go`.
+Go database layer modelled on Drizzle. `pg` is typed SQL for PostgreSQL on pgx: the schema is Go structs, `go generate` turns them into typed columns, and the `weave` CLI writes migrations from them. `kv` is one interface over memory, bbolt, etcd, Redis, Valkey and Redis Cluster, with typed keyspaces on top. No runtime reflection beyond struct tags; no code generation besides `weave_gen.go`.
 
 ## Setup
 
 ```bash
 go get github.com/swiftlylabs/weave/pg            # PostgreSQL
-go get github.com/swiftlylabs/weave/kv github.com/swiftlylabs/weave/kv/memory   # or kv/bolt, kv/redis
+go get github.com/swiftlylabs/weave/kv github.com/swiftlylabs/weave/kv/memory   # or kv/bolt, kv/redis, kv/etcd
 go install github.com/swiftlylabs/weave/cmd/weave@latest
 ```
 
@@ -74,6 +74,7 @@ type User struct {
 - Column name: the `db` tag name, else snake case of the field (`TeamID` becomes `team_id`).
 - `db` options: `pk` (several make a composite key), `identity`, `unique` or `unique=name`, `index` or `index=name`, `uindex` or `uindex=name` (fields with the same name share one constraint or index, columns in field order).
 - `default:"<SQL>"` is raw SQL, so strings need their own quotes: `default:"'member'"`, `default:"gen_random_uuid()"`, `default:"0"`. A zero value on insert writes `DEFAULT` for fields with `identity` or `default`.
+- `generated:"<SQL>"` is a stored generated column (`GENERATED ALWAYS AS (...) STORED`, PostgreSQL 12+). `Insert` and `Copy` never write it; it cannot also have `default` or `identity`. `push` ignores parentheses, casts and spaces when comparing expressions; changing one needs PostgreSQL 17.
 - `references:"table.column"` with `onDelete` and `onUpdate` set to `cascade`, `restrict`, `set null`, `set default` (write `set_null` in the tag).
 - Struct-level directives go above `type`, one per line:
   - `//weave:check <name> <expr>`: a CHECK constraint.
@@ -93,6 +94,9 @@ pg.Select(pool, u).Where(pg.Eq(u.Role, db.RoleAdmin)).OrderBy(pg.Desc(u.ID)).Lim
 pg.Select(pool, u).Where(pg.Eq(u.ID, id)).First(ctx)                 // pgx.ErrNoRows when none
 pg.Select(pool, u).Where(cond).Count(ctx)                            // ignores order, limit, offset
 pg.Select(pool, u).Distinct().ForUpdate().SQL()                      // also ForShare; SQL() returns (string, []any)
+pg.Select(pool, u).DistinctOn(u.TeamID).OrderBy(u.TeamID, pg.Desc(u.ID)).All(ctx) // first row per team; OrderBy must start with the same columns
+pg.Select(tx, j).ForUpdate().SkipLocked().First(ctx)                 // or NoWait(); both need ForUpdate or ForShare, else a panic
+for row, err := range pg.Select(pool, u).OrderBy(u.ID).Each(ctx) {}  // streams rows (iter.Seq2); no With, holds a connection until the loop ends
 pg.Select(pool, u).InnerJoin(t, on).LeftJoin(t, on).All(ctx)         // reads only u's columns; use SelectAs for more
 ```
 
@@ -115,7 +119,7 @@ pg.Select(pool, u).InnerJoin(t, on).LeftJoin(t, on).All(ctx)         // reads on
 | `And(...)`, `Or(...)`, `Not(c)` | `nil` conditions are skipped, so optional filters can be built as `var c pg.Cond` |
 | `pg.Sql[bool]("...", args...)` | raw SQL as a condition |
 
-Aggregates: `Count()`, `CountOf(e)`, `CountDistinct(e)` give `int64`; `Sum` and `Avg` give `*float64`; `Min` and `Max` give `*T`, nil for no rows.
+Aggregates: `Count()`, `CountOf(e)`, `CountDistinct(e)` give `int64`; `Sum` and `Avg` give `*float64`; `Min` and `Max` give `*T`, nil for no rows. `pg.Coalesce(pg.Sum(p.Score), 0.0)` turns such a pointer into a plain value.
 
 `pg.Sql[T](sql, args...)` writes expressions in place and sends other arguments as parameters. A `?` inside quotes is left alone, and `??` writes a literal `?` (for the jsonb operator). Never concatenate user input into SQL.
 
@@ -150,7 +154,7 @@ rows, err := pg.SelectAs[WithTeam](pool, db.Users, db.Teams).From(db.Users).
 
 - A plain column goes to the field with its column name (snake case or the `db` tag). An expression must be named with `pg.As(e, "name")`.
 - A whole table goes to the field whose type is that row struct, or a pointer to it. A pointer stays nil when a left join finds no row.
-- `SelectAs` needs `From`. It also has `InnerJoin`, `LeftJoin`, `RightJoin`, `FullJoin`, `Where`, `GroupBy`, `Having`, `OrderBy`, `Distinct`, `Limit`, `Offset`, `First`, `All`.
+- `SelectAs` needs `From`. It also has `InnerJoin`, `LeftJoin`, `RightJoin`, `FullJoin`, `Where`, `GroupBy`, `Having`, `OrderBy`, `Distinct`, `DistinctOn`, `Limit`, `Offset`, `First`, `All`.
 
 ### Insert, update, delete
 
@@ -172,7 +176,10 @@ rows, err = pg.Delete(pool, u).Where(cond).Returning(ctx)
 - `Update` and `Delete` refuse to run without `Where`. To touch every row, write `Where(pg.Sql[bool]("true"))`.
 - `Insert` without `Values` is an error. Large inserts are split under PostgreSQL's 65535-parameter limit; when that takes several statements they share one transaction, so a failure writes nothing.
 - `Insert` returns rows in input order (PostgreSQL does not formally promise this). For strict ordering, use `Batch` with one `Insert` per row.
-- `Excluded(col)` is the value the insert tried to write, inside `DoUpdate`.
+- `Excluded(col)` is the value the insert tried to write, inside `DoUpdate`. `DoUpdateWhere(cond, sets...)` updates only when `cond` holds (the table's own columns are the existing row).
+- `Update` and `Delete` also have `ReturningOne` (first affected row, `pgx.ErrNoRows` when none).
+- `pg.Copy(ctx, pool, u, rows)` bulk loads with `COPY` (pool, `*pgx.Conn` or `pgx.Tx`). Zero identity and `default` fields are left to the database, all rows must agree on them, there is no `OnConflict`, and enum array columns are refused.
+- `pg.IsUniqueViolation(err)` and `pg.IsForeignKeyViolation(err)` return the constraint name and whether the error is that violation.
 
 ### Set operations, CTEs, batches, views
 
@@ -298,6 +305,7 @@ Flags: `-schema` (default `./db`), `-out` (default `./migrations`), `-url` (defa
 s := memory.New()                                          // in process; pub/sub only within this object
 s, err := bolt.Open("data/app.db")                         // one file, one process
 s, err := redis.Open("redis://:pass@host:6379/0")          // Redis or Valkey, single node or sentinel
+s, err := etcd.Open("etcd://host:2379/myapp")              // etcd; every key lives under myapp/; etcds:// is TLS
 s, err := redis.OpenCluster("redis://host1:7000?addr=host2:7000&addr=host3:7000")
 s := redis.New(goredisClient)                              // any goredis.UniversalClient, not a Ring
 defer s.Close()
@@ -371,7 +379,7 @@ msg := <-sub.Messages()                                // kv.Message{Channel, Pa
 
 `bus.PSubscribe(ctx, "orders.*", "user:[0-9]?")` follows every channel matching a glob (`*`, `?`, `[abc]`, `[a-z]`, `[^abc]`, `\` escape; bytewise, as Redis); `Message.Channel` is the actual channel.
 
-Redis and Valkey deliver to every client. Memory and bbolt deliver only to subscribers of the same open store object. A subscriber whose buffer is full misses the newest message, so a slow reader never blocks `Publish`. On a cluster, the count is the one node's view.
+Redis and Valkey deliver to every client. Memory, bbolt and etcd deliver only to subscribers of the same open store object (etcd has no publish and subscribe). A subscriber whose buffer is full misses the newest message, so a slow reader never blocks `Publish`. On a cluster, the count is the one node's view.
 
 ### Migrations
 
@@ -392,8 +400,9 @@ Applied versions live under the `weave:migrations` key. A run holds `weave:migra
 ### Limits
 
 - `Keys`, `IDs` and `Model.All` load every matching key into memory; on Redis and Valkey, `Keys` walks the keyspace with `SCAN` (every master on a cluster). Use them for admin work and migrations, not per request.
-- bbolt and memory rewrite a whole collection on each write. Fine for small ones, slow for a hash with millions of fields.
-- bbolt keeps expired keys on disk until they are overwritten or deleted. They are never returned.
+- bbolt, etcd and memory rewrite a whole collection on each write. Fine for small ones, slow for a hash with millions of fields.
+- bbolt and etcd keep expired keys until they are overwritten or deleted. They are never returned.
+- etcd stores each key's value whole in one etcd key, and etcd refuses a request over its limit (1.5 MiB by default). Use a prefix in the URL on a shared cluster, because `Keys` reads everything under it. A write that races another on the same key is retried.
 - A Redis `Ring` is not supported: `Keys` would only see one shard.
 
 ## Testing
@@ -401,7 +410,7 @@ Applied versions live under the `weave:migrations` key. A run holds `weave:migra
 - Key-value code: use `memory.New()`. No server, no cleanup.
 - PostgreSQL: use a real database. Give each test its own schema via `search_path` (`cfg.ConnConfig.RuntimeParams["search_path"] = schema`), then build the tables with `pg.Migrate` or `schema.Push(ctx, pool, db.Schema, false)`, and drop the schema afterwards.
 - Assert missing rows with `errors.Is(err, pgx.ErrNoRows)` (pg) and `errors.Is(err, kv.ErrNotFound)` (kv).
-- weave's own tests read `WEAVE_POSTGRES_URL`, `WEAVE_REDIS_URL`, `WEAVE_VALKEY_URL` and `WEAVE_REDIS_CLUSTER_URL` and skip the backends whose variable is unset. Redis and Valkey databases are flushed by the tests, so use throwaway servers.
+- weave's own tests read `WEAVE_POSTGRES_URL`, `WEAVE_REDIS_URL`, `WEAVE_VALKEY_URL`, `WEAVE_REDIS_CLUSTER_URL` and `WEAVE_ETCD_URL` and skip the backends whose variable is unset. Redis and Valkey databases are flushed by the tests, so use throwaway servers.
 
 ## Not supported
 

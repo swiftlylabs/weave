@@ -7,7 +7,6 @@ import (
 	"github.com/swiftlylabs/weave/kv"
 )
 
-// Group is a consumer group of a stream: the last entry handed out and, per entry not yet acknowledged, its consumer.
 type Group struct {
 	LastMS, LastSeq uint64
 	Pending         map[string]string
@@ -43,6 +42,7 @@ func (e *Engine) GroupCreate(_ context.Context, key, group, start string) error 
 func (e *Engine) GroupRead(_ context.Context, key, group, consumer string, count int64) ([]kv.Entry, error) {
 	out := []kv.Entry{}
 	err := e.b.Update(func(tx Tx) error {
+		out = out[:0]
 		v, err := typed(tx, key, Stream)
 		if err != nil {
 			return err
@@ -74,10 +74,10 @@ func (e *Engine) GroupRead(_ context.Context, key, group, consumer string, count
 	return out, err
 }
 
-// Ack answers 0 for a missing key or group, as XACK does.
 func (e *Engine) Ack(_ context.Context, key, group string, ids ...string) (int64, error) {
 	var n int64
 	err := e.b.Update(func(tx Tx) error {
+		n = 0
 		v, err := typed(tx, key, Stream)
 		if err != nil {
 			return err

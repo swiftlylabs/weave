@@ -2,7 +2,9 @@ package pg
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"iter"
 	"reflect"
 	"slices"
 	"strconv"
@@ -14,8 +16,6 @@ import (
 
 type buildable interface{ build(b *builder) }
 
-// Setable is a query whose rows are R: a Select, a SelectAs or a set query. CTE and SetOf take these, so the row
-// types must agree.
 type Setable[R any] interface {
 	buildable
 	typed() R
@@ -23,8 +23,9 @@ type Setable[R any] interface {
 
 type tableInfo struct {
 	ref       string
+	ident     pgx.Identifier
 	model     *model
-	cte       buildable // set for a CTE: the query its WITH clause defines
+	cte       buildable
 	recursive bool
 }
 
@@ -45,7 +46,11 @@ func NewTable[R any](name string) *Table[R] {
 		panic(err)
 	}
 	models.Store(m.typ, m)
-	return &Table[R]{tableInfo{ref: ref, model: m}}
+	ident := pgx.Identifier{schemaName, table}
+	if schemaName == "" {
+		ident = pgx.Identifier{table}
+	}
+	return &Table[R]{tableInfo{ref: ref, ident: ident, model: m}}
 }
 
 func CTE[R any](name string, q Setable[R]) *Table[R] {
@@ -72,14 +77,10 @@ func (r recursiveBody) build(b *builder) {
 	r.step.build(b)
 }
 
-// RecursiveCTE names a WITH RECURSIVE query: base runs once, then step runs on the rows found so far until it finds
-// none, with UNION ALL. step receives a handle on the CTE itself: join it with a table, and build its columns with
-// NewColumn on that handle. Neither part may have ORDER BY or LIMIT; order and limit the query that reads the CTE.
 func RecursiveCTE[R any](name string, base Setable[R], step func(self *Table[R]) Setable[R]) *Table[R] {
 	return recursiveCTE(name, base, step, true)
 }
 
-// RecursiveCTEUnion is RecursiveCTE with UNION, which drops duplicate rows and so ends on cyclic data.
 func RecursiveCTEUnion[R any](name string, base Setable[R], step func(self *Table[R]) Setable[R]) *Table[R] {
 	return recursiveCTE(name, base, step, false)
 }
@@ -120,7 +121,9 @@ type clauses struct {
 	limit    int
 	offset   int
 	distinct bool
+	distOn   []Expr
 	lock     string
+	wait     string
 }
 
 func (c *clauses) build(b *builder, from *tableInfo, full bool) {
@@ -148,7 +151,10 @@ func (c *clauses) build(b *builder, from *tableInfo, full bool) {
 	if c.offset > 0 {
 		b.sql(" OFFSET ", strconv.Itoa(c.offset))
 	}
-	b.sql(c.lock)
+	if c.wait != "" && c.lock == "" {
+		panic("weave: SkipLocked and NoWait need ForUpdate or ForShare")
+	}
+	b.sql(c.lock, c.wait)
 }
 
 func emitWith(b *builder, from *tableInfo, joins []joinClause) {
@@ -191,11 +197,14 @@ func list(b *builder, head string, es []Expr) {
 	}
 }
 
-func (c *clauses) distinctSQL() string {
-	if c.distinct {
-		return "DISTINCT "
+func (c *clauses) selectHead(b *builder) {
+	b.sql("SELECT ")
+	if len(c.distOn) > 0 {
+		list(b, "DISTINCT ON (", c.distOn)
+		b.sql(") ")
+	} else if c.distinct {
+		b.sql("DISTINCT ")
 	}
-	return ""
 }
 
 type SelectQuery[R any] struct {
@@ -213,8 +222,6 @@ func (q *SelectQuery[R]) typed() R { var zero R; return zero }
 
 func (q *SelectQuery[R]) Where(c Cond) *SelectQuery[R] { q.c.where = append(q.c.where, c); return q }
 
-// InnerJoin and LeftJoin join a table to filter or order by it; only R's columns are read. Use SelectAs to read
-// columns of the joined table too.
 func (q *SelectQuery[R]) InnerJoin(t TableRef, on Cond) *SelectQuery[R] {
 	q.c.joins = append(q.c.joins, joinClause{"INNER", t.info(), on})
 	return q
@@ -234,6 +241,13 @@ func (q *SelectQuery[R]) Offset(n int) *SelectQuery[R] { q.c.offset = n; return 
 func (q *SelectQuery[R]) Distinct() *SelectQuery[R]    { q.c.distinct = true; return q }
 func (q *SelectQuery[R]) ForUpdate() *SelectQuery[R]   { q.c.lock = " FOR UPDATE"; return q }
 func (q *SelectQuery[R]) ForShare() *SelectQuery[R]    { q.c.lock = " FOR SHARE"; return q }
+func (q *SelectQuery[R]) SkipLocked() *SelectQuery[R]  { q.c.wait = " SKIP LOCKED"; return q }
+func (q *SelectQuery[R]) NoWait() *SelectQuery[R]      { q.c.wait = " NOWAIT"; return q }
+
+func (q *SelectQuery[R]) DistinctOn(es ...Expr) *SelectQuery[R] {
+	q.c.distOn = append(q.c.distOn, es...)
+	return q
+}
 
 func (q *SelectQuery[R]) With(ls ...Loader[R]) *SelectQuery[R] {
 	q.with = append(q.with, ls...)
@@ -242,7 +256,8 @@ func (q *SelectQuery[R]) With(ls ...Loader[R]) *SelectQuery[R] {
 
 func (q *SelectQuery[R]) build(b *builder) {
 	emitWith(b, &q.t.tableInfo, q.c.joins)
-	b.sql("SELECT ", q.c.distinctSQL(), q.t.model.columns)
+	q.c.selectHead(b)
+	b.sql(q.t.model.columns)
 	q.c.build(b, &q.t.tableInfo, true)
 }
 
@@ -252,7 +267,6 @@ func (q *SelectQuery[R]) SQL() (string, []any) {
 	return b.sb.String(), b.args
 }
 
-// All returns the rows; an empty slice, not nil, when nothing matches.
 func (q *SelectQuery[R]) All(ctx context.Context) ([]R, error) {
 	sql, args := q.SQL()
 	rv, err := query(ctx, q.db, q.t.model, sql, args...)
@@ -266,6 +280,17 @@ func (q *SelectQuery[R]) All(ctx context.Context) ([]R, error) {
 	return out, err
 }
 
+func (q *SelectQuery[R]) Each(ctx context.Context) iter.Seq2[R, error] {
+	if len(q.with) > 0 {
+		return func(yield func(R, error) bool) {
+			var zero R
+			yield(zero, errors.New("weave: Each cannot load relations; use All"))
+		}
+	}
+	sql, args := q.SQL()
+	return each[R](ctx, q.db, q.t.model, sql, args)
+}
+
 func (q *SelectQuery[R]) First(ctx context.Context) (R, error) {
 	one := *q
 	one.c.limit = 1
@@ -275,8 +300,10 @@ func (q *SelectQuery[R]) First(ctx context.Context) (R, error) {
 func (q *SelectQuery[R]) Count(ctx context.Context) (int64, error) {
 	var b builder
 	emitWith(&b, &q.t.tableInfo, q.c.joins)
-	if q.c.distinct {
-		b.sql("SELECT count(*) FROM (SELECT DISTINCT ", q.t.model.columns)
+	if q.c.distinct || len(q.c.distOn) > 0 {
+		b.sql("SELECT count(*) FROM (")
+		q.c.selectHead(&b)
+		b.sql(q.t.model.columns)
 		q.c.build(&b, &q.t.tableInfo, false)
 		b.sql(") d")
 	} else {
@@ -306,10 +333,6 @@ type SelectionQuery[R any] struct {
 	c      clauses
 }
 
-// SelectAs selects columns (named by their column name), expressions named with As, and whole tables into the
-// fields of R. A column or As name goes to the R field with that column name (db tag or snake_case); a table goes
-// to the R field whose type is that table's row struct, or a pointer to it, which stays nil when a left join
-// finds no row.
 func SelectAs[R any](db DB, fields ...Selectable) *SelectionQuery[R] {
 	return &SelectionQuery[R]{db: db, fields: fields}
 }
@@ -358,12 +381,17 @@ func (q *SelectionQuery[R]) Limit(n int) *SelectionQuery[R]  { q.c.limit = n; re
 func (q *SelectionQuery[R]) Offset(n int) *SelectionQuery[R] { q.c.offset = n; return q }
 func (q *SelectionQuery[R]) Distinct() *SelectionQuery[R]    { q.c.distinct = true; return q }
 
+func (q *SelectionQuery[R]) DistinctOn(es ...Expr) *SelectionQuery[R] {
+	q.c.distOn = append(q.c.distOn, es...)
+	return q
+}
+
 func (q *SelectionQuery[R]) build(b *builder) {
 	if q.from == nil {
 		panic("weave: SelectAs needs From")
 	}
 	emitWith(b, q.from, q.c.joins)
-	b.sql("SELECT ", q.c.distinctSQL())
+	q.c.selectHead(b)
 	n := 0
 	for _, f := range q.fields {
 		for _, s := range f.selection() {
@@ -496,8 +524,6 @@ type setPart[R any] struct {
 	q  Setable[R]
 }
 
-// SetQuery combines queries of the same rows with UNION, INTERSECT or EXCEPT. Its ORDER BY names output columns:
-// use Out. Columns are read into R by name.
 type SetQuery[R any] struct {
 	db            DB
 	parts         []setPart[R]
