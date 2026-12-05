@@ -93,9 +93,9 @@ Queries take the database first, then the table: `pg.Select(pool, db.Users)`. `u
 pg.Select(pool, u).Where(pg.Eq(u.Role, db.RoleAdmin)).OrderBy(pg.Desc(u.ID)).Limit(20).Offset(40).All(ctx) // []User, empty not nil
 pg.Select(pool, u).Where(pg.Eq(u.ID, id)).First(ctx)                 // pgx.ErrNoRows when none
 pg.Select(pool, u).Where(cond).Count(ctx)                            // ignores order, limit, offset
-pg.Select(pool, u).Distinct().ForUpdate().SQL()                      // also ForShare; SQL() returns (string, []any)
+pg.Select(pool, u).Distinct().ForUpdate().SQL()                      // also ForShare, ForNoKeyUpdate, ForKeyShare; after a LeftJoin name the table: ForUpdate(u). SQL() returns (string, []any)
 pg.Select(pool, u).DistinctOn(u.TeamID).OrderBy(u.TeamID, pg.Desc(u.ID)).All(ctx) // first row per team; OrderBy must start with the same columns
-pg.Select(tx, j).ForUpdate().SkipLocked().First(ctx)                 // or NoWait(); both need ForUpdate or ForShare, else a panic
+pg.Select(tx, j).ForUpdate().SkipLocked().First(ctx)                 // or NoWait(); both need a For... lock, else a panic
 for row, err := range pg.Select(pool, u).OrderBy(u.ID).Each(ctx) {}  // streams rows (iter.Seq2); no With, holds a connection until the loop ends
 pg.Select(pool, u).InnerJoin(t, on).LeftJoin(t, on).All(ctx)         // reads only u's columns; use SelectAs for more
 ```
@@ -110,7 +110,10 @@ pg.Select(pool, u).InnerJoin(t, on).LeftJoin(t, on).All(ctx)         // reads on
 | --- | --- |
 | `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte` (col, value) | `=`, `<>`, `>`, `>=`, `<`, `<=` |
 | `EqCol`, `NeCol`, `GtCol`, `GteCol`, `LtCol`, `LteCol` (col, col) | the same, between two columns or expressions (joins) |
-| `In(col, vs...)`, `NotIn` | `IN (...)`; no values gives `false` or `true` |
+| `In(col, vs...)`, `NotIn` | `= ANY($1)`, `<> ALL($1)`: one parameter for any number of values; no values gives `false` or `true` |
+| `IsDistinctFrom(col, v)`, `IsNotDistinctFrom`, `IsDistinctFromCol`, `IsNotDistinctFromCol` | `IS [NOT] DISTINCT FROM`: NULL is a value (`Ne` skips NULL rows) |
+| `Contains`, `StartsWith`, `EndsWith`, `IContains`, `IStartsWith`, `IEndsWith` (string col, text) | `LIKE` / `ILIKE` with `%`, `_`, `\` in the text escaped; use these for user input |
+| `RowGt`, `RowGte`, `RowLt`, `RowLte` (`pg.Row(cols...)`, values...) | `(a, b) > ($1, $2)` for keyset pagination; panics on a count mismatch |
 | `InQuery(e, sub)`, `NotInQuery`, `Exists(sub)`, `NotExists` | subqueries |
 | `IsNull(e)`, `IsNotNull(e)` | `IS [NOT] NULL` |
 | `Between(col, lo, hi)`, `NotBetween` | `BETWEEN` |
@@ -122,6 +125,9 @@ pg.Select(pool, u).InnerJoin(t, on).LeftJoin(t, on).All(ctx)         // reads on
 Aggregates: `Count()`, `CountOf(e)`, `CountDistinct(e)` give `int64`; `Sum` and `Avg` give `*float64`; `Min` and `Max` give `*T`, nil for no rows. `pg.Coalesce(pg.Sum(p.Score), 0.0)` turns such a pointer into a plain value.
 
 `pg.Sql[T](sql, args...)` writes expressions in place and sends other arguments as parameters. A `?` inside quotes is left alone, and `??` writes a literal `?` (for the jsonb operator). Never concatenate user input into SQL.
+
+- Window functions: `pg.Over(e, pg.PartitionBy(cols...).OrderBy(...))` over `RowNumber()`, `Rank()`, `DenseRank()` (`int64`), `Lag(e, n)`, `Lead(e, n)` (`*T`) or an aggregate; name them with `pg.As`. They cannot be in `Where`: filter through a `pg.CTE`.
+- `pg.Lateral[R]("alias", query)` is a subquery that may use earlier tables ("top N per row"). Join with `LeftJoin(lat, pg.Sql[bool]("true"))`; read it with `SelectAs` into a field of type `R` or `*R`; columns for `Where` come from `pg.NewColumn[T](lat, "name")`.
 
 Comparisons are typed: `pg.Eq(u.Name, 5)` does not compile. A nullable column compares by its value type (`*int64` is `pg.Column[int64]`). Use `IsNull` to test for NULL and `pg.SetNull` to write it.
 
@@ -180,6 +186,9 @@ rows, err = pg.Delete(pool, u).Where(cond).Returning(ctx)
 - `Update` and `Delete` also have `ReturningOne` (first affected row, `pgx.ErrNoRows` when none).
 - `pg.Copy(ctx, pool, u, rows)` bulk loads with `COPY` (pool, `*pgx.Conn` or `pgx.Tx`). Zero identity and `default` fields are left to the database, all rows must agree on them, there is no `OnConflict`, and enum array columns are refused.
 - `pg.IsUniqueViolation(err)` and `pg.IsForeignKeyViolation(err)` return the constraint name and whether the error is that violation.
+- `OnConflict(cols...).Where(pg.Sql[bool]("NOT deleted"))` targets a partial unique index (literal SQL, no parameters); `OnConflictConstraint("name")` names a constraint.
+- `Insert(...).FromSelect(query, columns...)` is `INSERT ... SELECT` into those columns (no `Values`; `OnConflict`, `Returning` work).
+- `Update(...).From(tables...)` is `UPDATE ... FROM`; `Delete(...).Using(tables...)` is `DELETE ... USING`. Join conditions go in `Where`.
 
 ### Set operations, CTEs, batches, views
 
@@ -267,11 +276,15 @@ err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 
 `pgx.BeginFunc` commits when the function returns nil and rolls back otherwise.
 
+- `pg.Retry(ctx, pool, pgx.TxOptions{IsoLevel: pgx.Serializable}, fn)` is `BeginTxFunc` that reruns `fn` (5 attempts, backoff) on serialization failure `40001` or deadlock `40P01`; `fn` must be safe to rerun. It takes a pool or `*pgx.Conn`, not a `Tx`.
+- `pg.AdvisoryLock(ctx, tx, key)` and `pg.TryAdvisoryLock(ctx, tx, key)` are transaction-level locks and refuse anything but a `pgx.Tx`; `pg.AdvisoryKey(name)` makes the key.
+- `pg.Explain(ctx, db, q)` returns the plan of any built query; `pg.ExplainAnalyze` also runs it, so a write needs a `pgx.Tx` you roll back.
+
 ## Migrations and the schema package
 
 `pg.Migrate(ctx, db, ms)` runs each pending migration in its own transaction, under a PostgreSQL advisory lock, and records it in `weave_migrations`. `pg.Rollback(ctx, db, ms, n)` runs the down files of the newest `n`. `pg.Applied(ctx, db)` lists applied versions. A `pg.Migration` is `{Version, Name, Up, Down string}`; it can be written in code instead of loaded from files.
 
-Migration files: `NNNN_name.up.sql` with optional `NNNN_name.down.sql`. A file may hold several statements. Statements that cannot run inside a transaction (`CREATE INDEX CONCURRENTLY`) are not supported.
+Migration files: `NNNN_name.up.sql` with optional `NNNN_name.down.sql`. A file may hold several statements. A file that cannot run inside a transaction (`CREATE INDEX CONCURRENTLY`) starts with the line `-- weave:notx` and must hold exactly one statement (use `IF NOT EXISTS`): it runs without `BEGIN` under a session advisory lock, needs a `*pgxpool.Pool` or `*pgx.Conn`, and is recorded only after it succeeds. The marker is read per file, so the down file needs its own (`Migration.NoTx`, `DownNoTx` in code).
 
 The `pg/schema` package does the same work from Go:
 

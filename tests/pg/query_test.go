@@ -31,9 +31,9 @@ func TestSelectSQL(t *testing.T) {
 		OrderBy(pg.Desc(u.ID), u.Name).Limit(5).Offset(10).ForUpdate().
 		SQL()
 	wantSQL(t, sql, args, `SELECT `+userCols+` FROM "users"`+
-		` WHERE ((("users"."name" = $1) AND ("users"."id" > $2)) AND (("users"."email" LIKE $3) OR ("users"."team_id" IS NULL) OR ("users"."role" IN ($4, $5)))`+
-		` AND NOT ("users"."tags" @> $6)) ORDER BY "users"."id" DESC, "users"."name" LIMIT 5 OFFSET 10 FOR UPDATE`,
-		"Ada", int64(10), "%@x.com", testdb.RoleAdmin, testdb.RoleMember, []string{"go"})
+		` WHERE ((("users"."name" = $1) AND ("users"."id" > $2)) AND (("users"."email" LIKE $3) OR ("users"."team_id" IS NULL) OR ("users"."role" = ANY($4)))`+
+		` AND NOT ("users"."tags" @> $5)) ORDER BY "users"."id" DESC, "users"."name" LIMIT 5 OFFSET 10 FOR UPDATE`,
+		"Ada", int64(10), "%@x.com", `{"admin","member"}`, []string{"go"})
 }
 
 func TestEmptyConditions(t *testing.T) {

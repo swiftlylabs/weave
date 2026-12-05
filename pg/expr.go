@@ -69,8 +69,8 @@ func GteCol[T any](a, c Typed[T]) Cond { return binop(a, ">=", c) }
 func LtCol[T any](a, c Typed[T]) Cond  { return binop(a, "<", c) }
 func LteCol[T any](a, c Typed[T]) Cond { return binop(a, "<=", c) }
 
-func In[T any](a Typed[T], vs ...T) Cond    { return in(a, "IN", "false", vs) }
-func NotIn[T any](a Typed[T], vs ...T) Cond { return in(a, "NOT IN", "true", vs) }
+func In[T any](a Typed[T], vs ...T) Cond    { return in(a, "= ANY", "false", vs) }
+func NotIn[T any](a Typed[T], vs ...T) Cond { return in(a, "<> ALL", "true", vs) }
 
 func in[T any](a Expr, op, empty string, vs []T) Cond {
 	return expr[bool](func(b *builder) {
@@ -80,13 +80,8 @@ func in[T any](a Expr, op, empty string, vs []T) Cond {
 		}
 		b.sql("(")
 		a.build(b)
-		b.sql(" ", op, " (")
-		for i, v := range vs {
-			if i > 0 {
-				b.sql(", ")
-			}
-			b.param(v)
-		}
+		b.sql(" ", op, "(")
+		b.param(vs)
 		b.sql("))")
 	})
 }

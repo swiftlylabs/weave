@@ -14,10 +14,43 @@ import (
 
 const maxParams = 65535
 
+func (*InsertQuery[R]) writes() {}
+func (*UpdateQuery[R]) writes() {}
+func (*DeleteQuery[R]) writes() {}
+
+func usingJoins(ts []*tableInfo) []joinClause {
+	out := make([]joinClause, len(ts))
+	for i, t := range ts {
+		out[i] = joinClause{t: t}
+	}
+	return out
+}
+
+func tableList(b *builder, head string, ts []*tableInfo) {
+	for i, t := range ts {
+		if i == 0 {
+			b.sql(head)
+		} else {
+			b.sql(", ")
+		}
+		b.sql(t.ref)
+	}
+}
+
+func refs(ts []TableRef) []*tableInfo {
+	out := make([]*tableInfo, len(ts))
+	for i, t := range ts {
+		out[i] = t.info()
+	}
+	return out
+}
+
 type InsertQuery[R any] struct {
 	db       DB
 	t        *Table[R]
 	rows     []R
+	sub      Expr
+	cols     []ColumnRef
 	conflict func(b *builder)
 }
 
@@ -30,12 +63,30 @@ func (q *InsertQuery[R]) Values(rows ...R) *InsertQuery[R] {
 	return q
 }
 
-type Conflict[R any] struct {
-	q      *InsertQuery[R]
-	target []ColumnRef
+func (q *InsertQuery[R]) FromSelect(sub Expr, columns ...ColumnRef) *InsertQuery[R] {
+	q.sub, q.cols = sub, columns
+	return q
 }
 
-func (q *InsertQuery[R]) OnConflict(target ...ColumnRef) *Conflict[R] { return &Conflict[R]{q, target} }
+type Conflict[R any] struct {
+	q          *InsertQuery[R]
+	target     []ColumnRef
+	where      Cond
+	constraint string
+}
+
+func (q *InsertQuery[R]) OnConflict(target ...ColumnRef) *Conflict[R] {
+	return &Conflict[R]{q: q, target: target}
+}
+
+func (q *InsertQuery[R]) OnConflictConstraint(name string) *Conflict[R] {
+	return &Conflict[R]{q: q, constraint: name}
+}
+
+func (c *Conflict[R]) Where(index Cond) *Conflict[R] {
+	c.where = index
+	return c
+}
 
 func (c *Conflict[R]) DoNothing() *InsertQuery[R] {
 	c.q.conflict = func(b *builder) {
@@ -64,6 +115,10 @@ func (c *Conflict[R]) DoUpdateWhere(where Cond, sets ...Assignment) *InsertQuery
 
 func (c *Conflict[R]) targetSQL(b *builder) {
 	b.sql(" ON CONFLICT")
+	if c.constraint != "" {
+		b.sql(" ON CONSTRAINT ", schema.Quote(c.constraint))
+		return
+	}
 	if len(c.target) == 0 {
 		return
 	}
@@ -72,32 +127,45 @@ func (c *Conflict[R]) targetSQL(b *builder) {
 		names[i] = schema.Quote(t.column())
 	}
 	b.sql(" (", strings.Join(names, ", "), ")")
+	if c.where != nil {
+		b.sql(" WHERE ")
+		c.where.build(b)
+	}
 }
 
 func (q *InsertQuery[R]) build(b *builder, rows []R, returning bool) {
 	m := q.t.model
-	names := make([]string, len(m.written))
-	for i, f := range m.written {
-		names[i] = schema.Quote(f.name)
-	}
-	b.sql("INSERT INTO ", q.t.ref, " (", strings.Join(names, ", "), ") VALUES ")
-	for r := range rows {
-		rv := reflect.ValueOf(&rows[r]).Elem()
-		if r > 0 {
-			b.sql(", ")
+	if q.sub != nil {
+		names := make([]string, len(q.cols))
+		for i, c := range q.cols {
+			names[i] = schema.Quote(c.column())
 		}
-		b.sql("(")
+		b.sql("INSERT INTO ", q.t.ref, " (", strings.Join(names, ", "), ") ")
+		q.sub.build(b)
+	} else {
+		names := make([]string, len(m.written))
 		for i, f := range m.written {
-			if i > 0 {
+			names[i] = schema.Quote(f.name)
+		}
+		b.sql("INSERT INTO ", q.t.ref, " (", strings.Join(names, ", "), ") VALUES ")
+		for r := range rows {
+			rv := reflect.ValueOf(&rows[r]).Elem()
+			if r > 0 {
 				b.sql(", ")
 			}
-			if fv := rv.FieldByIndex(f.index); f.auto && fv.IsZero() {
-				b.sql("DEFAULT")
-			} else {
-				b.param(fv.Interface())
+			b.sql("(")
+			for i, f := range m.written {
+				if i > 0 {
+					b.sql(", ")
+				}
+				if fv := rv.FieldByIndex(f.index); f.auto && fv.IsZero() {
+					b.sql("DEFAULT")
+				} else {
+					b.param(fv.Interface())
+				}
 			}
+			b.sql(")")
 		}
-		b.sql(")")
 	}
 	if q.conflict != nil {
 		q.conflict(b)
@@ -144,6 +212,15 @@ func (q *InsertQuery[R]) ReturningOne(ctx context.Context) (R, error) {
 }
 
 func (q *InsertQuery[R]) chunks(ctx context.Context, run func(DB, []R) error) error {
+	if q.sub != nil {
+		switch {
+		case len(q.rows) > 0:
+			return errors.New("weave: Insert cannot have both Values and FromSelect")
+		case len(q.cols) == 0:
+			return errors.New("weave: FromSelect needs the columns it fills")
+		}
+		return run(q.db, nil)
+	}
 	if len(q.rows) == 0 {
 		return errors.New("weave: Insert without Values")
 	}
@@ -169,6 +246,7 @@ type UpdateQuery[R any] struct {
 	db    DB
 	t     *Table[R]
 	sets  []Assignment
+	from  []*tableInfo
 	where []Cond
 }
 
@@ -180,6 +258,12 @@ func (q *UpdateQuery[R]) Set(sets ...Assignment) *UpdateQuery[R] {
 	q.sets = append(q.sets, sets...)
 	return q
 }
+
+func (q *UpdateQuery[R]) From(ts ...TableRef) *UpdateQuery[R] {
+	q.from = append(q.from, refs(ts)...)
+	return q
+}
+
 func (q *UpdateQuery[R]) Where(c Cond) *UpdateQuery[R] { q.where = append(q.where, c); return q }
 
 func (q *UpdateQuery[R]) build(b *builder, returning bool) error {
@@ -189,8 +273,10 @@ func (q *UpdateQuery[R]) build(b *builder, returning bool) error {
 	if len(q.where) == 0 {
 		return errors.New(`weave: Update without Where; use Where(pg.Sql[bool]("true")) to update every row`)
 	}
+	emitWith(b, &q.t.tableInfo, usingJoins(q.from))
 	b.sql("UPDATE ", q.t.ref, " SET ")
 	buildSets(b, q.sets)
+	tableList(b, " FROM ", q.from)
 	b.sql(" WHERE ")
 	And(q.where...).build(b)
 	if returning {
@@ -222,11 +308,17 @@ func (q *UpdateQuery[R]) ReturningOne(ctx context.Context) (R, error) {
 type DeleteQuery[R any] struct {
 	db    DB
 	t     *Table[R]
+	using []*tableInfo
 	where []Cond
 }
 
 func Delete[R any](db DB, t TableOf[R]) *DeleteQuery[R] {
 	return &DeleteQuery[R]{db: db, t: t.table()}
+}
+
+func (q *DeleteQuery[R]) Using(ts ...TableRef) *DeleteQuery[R] {
+	q.using = append(q.using, refs(ts)...)
+	return q
 }
 
 func (q *DeleteQuery[R]) Where(c Cond) *DeleteQuery[R] { q.where = append(q.where, c); return q }
@@ -235,7 +327,10 @@ func (q *DeleteQuery[R]) build(b *builder, returning bool) error {
 	if len(q.where) == 0 {
 		return errors.New(`weave: Delete without Where; use Where(pg.Sql[bool]("true")) to delete every row`)
 	}
-	b.sql("DELETE FROM ", q.t.ref, " WHERE ")
+	emitWith(b, &q.t.tableInfo, usingJoins(q.using))
+	b.sql("DELETE FROM ", q.t.ref)
+	tableList(b, " USING ", q.using)
+	b.sql(" WHERE ")
 	And(q.where...).build(b)
 	if returning {
 		b.sql(" RETURNING ", q.t.model.columns)

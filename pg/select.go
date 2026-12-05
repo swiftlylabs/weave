@@ -26,6 +26,7 @@ type tableInfo struct {
 	ident     pgx.Identifier
 	model     *model
 	cte       buildable
+	lateral   buildable
 	recursive bool
 }
 
@@ -60,6 +61,15 @@ func CTE[R any](name string, q Setable[R]) *Table[R] {
 		panic(err)
 	}
 	return &Table[R]{tableInfo{ref: ref, model: m, cte: q}}
+}
+
+func Lateral[R any](alias string, q Setable[R]) *Table[R] {
+	ref := schema.Quote(alias)
+	m, err := newModel(reflect.TypeFor[R](), ref)
+	if err != nil {
+		panic(err)
+	}
+	return &Table[R]{tableInfo{ref: ref, model: m, lateral: q}}
 }
 
 type recursiveBody struct {
@@ -123,13 +133,27 @@ type clauses struct {
 	distinct bool
 	distOn   []Expr
 	lock     string
+	lockOf   []*tableInfo
 	wait     string
+}
+
+func (c *clauses) setLock(mode string, of []TableRef) {
+	c.lock, c.lockOf = mode, nil
+	for _, t := range of {
+		c.lockOf = append(c.lockOf, t.info())
+	}
 }
 
 func (c *clauses) build(b *builder, from *tableInfo, full bool) {
 	b.sql(" FROM ", from.ref)
 	for _, j := range c.joins {
-		b.sql(" ", j.kind, " JOIN ", j.t.ref, " ON ")
+		if j.t.lateral != nil {
+			b.sql(" ", j.kind, " JOIN LATERAL (")
+			j.t.lateral.build(b)
+			b.sql(") AS ", j.t.ref, " ON ")
+		} else {
+			b.sql(" ", j.kind, " JOIN ", j.t.ref, " ON ")
+		}
 		j.on.build(b)
 	}
 	if len(c.where) > 0 {
@@ -152,9 +176,18 @@ func (c *clauses) build(b *builder, from *tableInfo, full bool) {
 		b.sql(" OFFSET ", strconv.Itoa(c.offset))
 	}
 	if c.wait != "" && c.lock == "" {
-		panic("weave: SkipLocked and NoWait need ForUpdate or ForShare")
+		panic("weave: SkipLocked and NoWait need a lock: call ForUpdate, ForNoKeyUpdate, ForShare or ForKeyShare")
 	}
-	b.sql(c.lock, c.wait)
+	b.sql(c.lock)
+	for i, t := range c.lockOf {
+		if i == 0 {
+			b.sql(" OF ")
+		} else {
+			b.sql(", ")
+		}
+		b.sql(t.ref)
+	}
+	b.sql(c.wait)
 }
 
 func emitWith(b *builder, from *tableInfo, joins []joinClause) {
@@ -239,10 +272,29 @@ func (q *SelectQuery[R]) OrderBy(es ...Expr) *SelectQuery[R] {
 func (q *SelectQuery[R]) Limit(n int) *SelectQuery[R]  { q.c.limit = n; return q }
 func (q *SelectQuery[R]) Offset(n int) *SelectQuery[R] { q.c.offset = n; return q }
 func (q *SelectQuery[R]) Distinct() *SelectQuery[R]    { q.c.distinct = true; return q }
-func (q *SelectQuery[R]) ForUpdate() *SelectQuery[R]   { q.c.lock = " FOR UPDATE"; return q }
-func (q *SelectQuery[R]) ForShare() *SelectQuery[R]    { q.c.lock = " FOR SHARE"; return q }
-func (q *SelectQuery[R]) SkipLocked() *SelectQuery[R]  { q.c.wait = " SKIP LOCKED"; return q }
-func (q *SelectQuery[R]) NoWait() *SelectQuery[R]      { q.c.wait = " NOWAIT"; return q }
+
+func (q *SelectQuery[R]) ForUpdate(of ...TableRef) *SelectQuery[R] {
+	q.c.setLock(" FOR UPDATE", of)
+	return q
+}
+
+func (q *SelectQuery[R]) ForNoKeyUpdate(of ...TableRef) *SelectQuery[R] {
+	q.c.setLock(" FOR NO KEY UPDATE", of)
+	return q
+}
+
+func (q *SelectQuery[R]) ForShare(of ...TableRef) *SelectQuery[R] {
+	q.c.setLock(" FOR SHARE", of)
+	return q
+}
+
+func (q *SelectQuery[R]) ForKeyShare(of ...TableRef) *SelectQuery[R] {
+	q.c.setLock(" FOR KEY SHARE", of)
+	return q
+}
+
+func (q *SelectQuery[R]) SkipLocked() *SelectQuery[R] { q.c.wait = " SKIP LOCKED"; return q }
+func (q *SelectQuery[R]) NoWait() *SelectQuery[R]     { q.c.wait = " NOWAIT"; return q }
 
 func (q *SelectQuery[R]) DistinctOn(es ...Expr) *SelectQuery[R] {
 	q.c.distOn = append(q.c.distOn, es...)

@@ -47,7 +47,7 @@ func TestLockWaitSQL(t *testing.T) {
 		t.Errorf("the order of the calls does not matter: %s", sql)
 	}
 	defer func() {
-		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "need ForUpdate or ForShare") {
+		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "need a lock: call ForUpdate") {
 			t.Fatal(r)
 		}
 	}()

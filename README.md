@@ -186,7 +186,7 @@ n, err := q.Count(ctx)     // ignores order, limit and offset
 sql, args := q.SQL()       // for logging or EXPLAIN
 ```
 
-`InnerJoin(t, on)` and `LeftJoin(t, on)` filter by another table; `Distinct()`, `ForUpdate()` and `ForShare()` do what they say.
+`InnerJoin(t, on)` and `LeftJoin(t, on)` filter by another table; `Distinct()` does what it says. The row locks are `ForUpdate()`, `ForNoKeyUpdate()`, `ForShare()` and `ForKeyShare()` (`ForNoKeyUpdate` and `ForKeyShare` block less when foreign keys point at the row). PostgreSQL cannot lock the nullable side of an outer join, so after a `LeftJoin` name the tables to lock: `ForUpdate(u)` writes `FOR UPDATE OF "users"`.
 
 `DistinctOn(cols...)` is `DISTINCT ON`: one row per value, the first in `OrderBy`, which must start with the same columns. Here the best post of each author (`Count` counts those rows):
 
@@ -194,7 +194,7 @@ sql, args := q.SQL()       // for logging or EXPLAIN
 best, err := pg.Select(pool, p).DistinctOn(p.AuthorID).OrderBy(p.AuthorID, pg.Desc(p.Score)).All(ctx)
 ```
 
-`SkipLocked()` and `NoWait()` follow `ForUpdate()` or `ForShare()` (a panic otherwise). `SKIP LOCKED` is how several workers share a job table:
+`SkipLocked()` and `NoWait()` follow one of the locks (a panic otherwise). `SKIP LOCKED` is how several workers share a job table:
 
 ```go
 err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
@@ -226,7 +226,10 @@ The connection is held until the loop ends, so do not run other queries on a `pg
 | ---------------------------------------------------------- | ------------------------------------- |
 | `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte` `(col, value)`        | `=`, `<>`, `>`, `>=`, `<`, `<=`       |
 | `EqCol`, `NeCol`, `GtCol`, ... `(a, b)`                    | the same between two expressions      |
-| `In(col, values...)`, `NotIn`                              | `IN (...)`; no values is `false` / `true` |
+| `In(col, values...)`, `NotIn`                              | `= ANY($1)`, `<> ALL($1)`: one parameter however many values, so no 65535 limit; no values is `false` / `true` |
+| `IsDistinctFrom(col, v)`, `IsNotDistinctFrom`, `IsDistinctFromCol`, `IsNotDistinctFromCol` | `IS [NOT] DISTINCT FROM`: NULL counts as a value, so it is true when only one side is NULL (`Ne` is then unknown and skips the row) |
+| `Contains`, `StartsWith`, `EndsWith`, `IContains`, `IStartsWith`, `IEndsWith` `(col, text)` | `LIKE` / `ILIKE` with `%`, `_` and `\` in `text` escaped, so user input matches literally (`pg.EscapeLike` for your own patterns) |
+| `RowGt`, `RowGte`, `RowLt`, `RowLte` `(pg.Row(cols...), values...)` | `(a, b) > ($1, $2)`, for keyset pagination |
 | `InQuery(col, subquery)`, `NotInQuery`, `Exists(subquery)`, `NotExists` | subqueries                |
 | `IsNull(e)`, `IsNotNull(e)`                                | `IS NULL`, `IS NOT NULL`              |
 | `Between(col, lo, hi)`, `NotBetween`                       | `BETWEEN`                             |
@@ -239,6 +242,45 @@ The connection is held until the loop ends, so do not run other queries on a `pg
 | `Sql[T]("lower(?) = ?", u.Email, "ada@x.com")`             | raw SQL as a typed expression: an expression argument is written in place, anything else is a parameter |
 
 In `Sql`, a `?` inside quotes is left alone and `??` writes a literal `?` (for the jsonb operator).
+
+### Keyset pagination, windows and lateral joins
+
+`RowGt`, `RowGte`, `RowLt` and `RowLte` compare a row of columns. That pages correctly through a sort column that has ties, where `Gt(u.CreatedAt, last.CreatedAt)` alone would skip the rows sharing the last value. Every column must sort the same way, and a NULL in the row makes the comparison unknown, so keep the sort columns `NOT NULL`. A wrong number of values panics, like `Sql`.
+
+```go
+page, err := pg.Select(pool, u).
+	Where(pg.RowGt(pg.Row(u.CreatedAt, u.ID), last.CreatedAt, last.ID)).
+	OrderBy(u.CreatedAt, u.ID).Limit(50).All(ctx)
+```
+
+`Over(e, window)` turns an aggregate or a ranking function into a window function. `PartitionBy(cols...)` starts a `Window` (no columns is the whole result) and `.OrderBy(...)` orders it. `RowNumber()`, `Rank()` and `DenseRank()` give `int64`; `Lag(e, n)` and `Lead(e, n)` give a pointer, nil past the edge.
+
+```go
+type Ranked struct {
+	Title string
+	Rank  int64
+	Prev  *float64
+}
+w := pg.PartitionBy(p.AuthorID).OrderBy(pg.Desc(p.Score))
+rows, err := pg.SelectAs[Ranked](pool, p.Title,
+	pg.As(pg.Over(pg.RowNumber(), w), "rank"),
+	pg.As(pg.Over(pg.Lag(p.Score, 1), w), "prev")).From(p).All(ctx)
+```
+
+PostgreSQL does not allow a window function in `Where`; to filter on one, make the query a `pg.CTE` and filter its column.
+
+`pg.Lateral[R](alias, query)` is a subquery that may refer to the tables before it: "the top 3 per row". Join it like a table, `ON true`. It is a table of `R`, so `SelectAs` reads it into a field of that type (a pointer stays nil when a left join finds nothing):
+
+```go
+top := pg.Lateral[db.Post]("top", pg.Select(pool, p).Where(pg.EqCol(p.AuthorID, u.ID)).OrderBy(pg.Desc(p.Score)).Limit(3))
+type UserTop struct {
+	User db.User
+	Post *db.Post
+}
+rows, err := pg.SelectAs[UserTop](pool, u, top).From(u).LeftJoin(top, pg.Sql[bool]("true")).All(ctx)
+```
+
+Columns of `top` for `Where` or `OrderBy` come from `pg.NewColumn[T](top, "score")`.
 
 ### Custom selects, joins and aggregates
 
@@ -283,6 +325,16 @@ pg.Insert(pool, u).Values(row).OnConflict(u.Email).DoUpdate(pg.SetExpr(u.Name, p
 pg.Insert(pool, u).Values(row).OnConflict().DoNothing() // ReturningOne gives pgx.ErrNoRows when skipped
 ```
 
+`OnConflict(cols...).Where(pred)` is for a partial unique index: PostgreSQL only matches the index when the conflict target repeats its predicate, so write it as literal SQL, `Where(pg.Sql[bool]("NOT deleted"))` (no parameters). `OnConflictConstraint("users_email_key")` names a constraint instead of columns.
+
+`FromSelect(query, columns...)` inserts the rows of a `SelectAs` (or any query) into the named columns, in order, in one statement. `OnConflict`, `Exec` and `Returning` work as with `Values`; `Values` and `FromSelect` together are an error:
+
+```go
+n, err := pg.Insert(pool, archive).FromSelect(
+	pg.SelectAs[struct{ Name string }](pool, u.Name).From(u).Where(pg.Eq(u.Role, db.RoleGuest)),
+	archive.Name).Exec(ctx)
+```
+
 `DoUpdateWhere(cond, sets...)` updates only when `cond` holds, for "only if newer" writes. Name the existing row by the table's columns and the new one with `pg.Excluded`:
 
 ```go
@@ -304,6 +356,13 @@ rows, err = pg.Delete(pool, u).Where(pg.Eq(u.ID, 1)).Returning(ctx)
 ```
 
 Both refuse to run without `Where`; write `Where(pg.Sql[bool]("true"))` to touch every row.
+
+`Update` has `From(tables...)` and `Delete` has `Using(tables...)` to bring other tables into `Where` (and, for `Update`, into `Set` values): `UPDATE ... FROM` and `DELETE ... USING`.
+
+```go
+pg.Update(pool, u).Set(pg.SetExpr(u.Name, pg.Sql[string]("?", t.Name))).From(t).Where(pg.EqCol(u.TeamID, t.ID)).Exec(ctx)
+pg.Delete(pool, p).Using(u).Where(pg.And(pg.EqCol(p.AuthorID, u.ID), pg.Eq(u.Role, db.RoleGuest))).Exec(ctx)
+```
 
 `ReturningOne` gives the first affected row, or `pgx.ErrNoRows` when none matched (it still changes every matching row; it only returns the first):
 
@@ -434,6 +493,27 @@ err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 })
 ```
 
+### Retrying transactions
+
+`pg.Retry(ctx, pool, pgx.TxOptions{IsoLevel: pgx.Serializable}, fn)` runs `fn` in a transaction like `BeginFunc`, and runs it again, up to 5 attempts with a short growing wait, when PostgreSQL reports a serialization failure (`40001`) or a deadlock (`40P01`), including one that only shows at commit. Any other error is returned at once. `fn` can run several times, so it must have no effects outside the transaction. It takes a pool or a `*pgx.Conn`, not a `pgx.Tx`: a nested transaction cannot be restarted on its own.
+
+### Advisory locks
+
+`pg.AdvisoryLock(ctx, tx, key)` waits for an advisory lock and `pg.TryAdvisoryLock(ctx, tx, key)` returns false instead of waiting. The lock lasts until `tx` commits or rolls back, so both refuse anything but a `pgx.Tx`: on a pool the lock would be released at once. `pg.AdvisoryKey("nightly-report")` makes a key from a name. (The migrations lock uses its own key.)
+
+```go
+err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	if ok, err := pg.TryAdvisoryLock(ctx, tx, pg.AdvisoryKey("nightly-report")); err != nil || !ok {
+		return err // nil when someone else is already running it
+	}
+	return runReport(ctx, tx)
+})
+```
+
+### EXPLAIN
+
+`pg.Explain(ctx, pool, q)` returns the plan, as text, of any query built here: `Select`, `SelectAs`, `SetOf`, `Insert`, `Update` or `Delete`. `pg.ExplainAnalyze` runs it too (`EXPLAIN (ANALYZE, BUFFERS)`), so for an `Insert`, `Update` or `Delete` it refuses anything but a `pgx.Tx`: run it in a transaction and roll back.
+
 ## The weave CLI
 
 | Command          | Does                                                                                          |
@@ -454,7 +534,7 @@ Flags: `-schema` (default `./db`), `-out` (default `./migrations`), `-url` (defa
 
 When a table or column disappears and another appears, `generate` and `push` ask whether it is a rename; the answer becomes `RENAME` statements (and the down migration renames back) instead of a drop and an add. Constraints and indexes that only changed name are renamed too.
 
-`generate` writes plain SQL: read it, edit it if you need to, commit it. Things PostgreSQL cannot do in place, such as removing an enum value, come out as a `-- weave:` comment and a warning. Statements that cannot run in a transaction (`CREATE INDEX CONCURRENTLY`) are not supported in migrations.
+`generate` writes plain SQL: read it, edit it if you need to, commit it. Things PostgreSQL cannot do in place, such as removing an enum value, come out as a `-- weave:` comment and a warning. A migration that cannot run in a transaction (`CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`) starts with the line `-- weave:notx`. weave then takes a session advisory lock on one connection and runs the file there, without `BEGIN`, as a single statement (several statements in one file would be one implicit transaction, which PostgreSQL refuses). A failure cannot be rolled back and the migration is recorded after the statement succeeds, so write it as `IF NOT EXISTS` / `IF EXISTS`. The marker is read in the `.up.sql` and the `.down.sql` file separately (`Migration.NoTx` and `DownNoTx` in code), and these migrations need a `*pgxpool.Pool` or `*pgx.Conn` rather than a `pgx.Tx`.
 
 `push` and `pull` report what they leave alone: views, materialized views, triggers and policies. A view cannot take parameters, so `pg.ViewSQL("active_users", query)` returns its `CREATE VIEW` text for a migration. Read a view with `pg.Raw` into a struct, not with a `//weave:table` struct, because `push` would try to create that table.
 
